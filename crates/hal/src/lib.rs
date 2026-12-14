@@ -4,6 +4,13 @@
 //! built-in real-time interpolated simulator so contributors can test without
 //! physical hardware.
 
+pub mod gcode;
+
+pub use gcode::{
+    format_move_command, list_serial_ports, parse_m114_position, GcodeConfig, GcodeController,
+    GcodeTransport, SerialGcodeTransport,
+};
+
 use fastpnp_units::{Deg, Location, Mm};
 use std::time::{Duration, Instant};
 use thiserror::Error;
