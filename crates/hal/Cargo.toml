@@ -11,3 +11,4 @@ workspace = true
 fastpnp-units.workspace = true
 thiserror.workspace = true
 log.workspace = true
+serialport.workspace = true
