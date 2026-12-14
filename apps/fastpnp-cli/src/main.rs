@@ -31,7 +31,7 @@ fn main() {
 
     println!(
         "FastPnP initialized. Placements: {}, Simulator pos: {:?}",
-        app.engine.project().placements.len(),
+        app.engine.project().board.placements.len(),
         app.controller.position()
     );
 }
