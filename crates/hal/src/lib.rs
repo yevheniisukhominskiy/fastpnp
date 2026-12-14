@@ -4,8 +4,10 @@
 //! built-in real-time interpolated simulator so contributors can test without
 //! physical hardware.
 
+pub mod camera;
 pub mod gcode;
 
+pub use camera::{Camera, CameraChannel, Frame, Light, SimulatedCamera};
 pub use gcode::{
     format_move_command, list_serial_ports, parse_m114_position, GcodeConfig, GcodeController,
     GcodeTransport, SerialGcodeTransport,
@@ -27,6 +29,9 @@ pub enum HalError {
     /// Serial, network, or protocol communication error.
     #[error("communication error: {0}")]
     Comm(String),
+    /// Camera capture or frame validation error.
+    #[error("camera error: {0}")]
+    Camera(String),
 }
 
 /// Abstract motion controller (G-code, Smoothieware, Marlin, Klipper, or Simulator).
@@ -88,6 +93,8 @@ pub struct SimulatedController {
     active_motion: Option<MotionSegment>,
     dwell_remaining_s: f64,
     vacuum_active: bool,
+    top_light: (bool, u8),
+    bottom_light: (bool, u8),
     last_wall_instant: Option<Instant>,
 }
 
@@ -254,6 +261,38 @@ impl Actuator for SimulatedController {
     }
 }
 
+impl Light for SimulatedController {
+    fn set_brightness(&mut self, channel: CameraChannel, brightness: u8) -> Result<(), HalError> {
+        match channel {
+            CameraChannel::Top => self.top_light.1 = brightness,
+            CameraChannel::Bottom => self.bottom_light.1 = brightness,
+        }
+        Ok(())
+    }
+
+    fn brightness(&self, channel: CameraChannel) -> u8 {
+        match channel {
+            CameraChannel::Top => self.top_light.1,
+            CameraChannel::Bottom => self.bottom_light.1,
+        }
+    }
+
+    fn set_enabled(&mut self, channel: CameraChannel, enabled: bool) -> Result<(), HalError> {
+        match channel {
+            CameraChannel::Top => self.top_light.0 = enabled,
+            CameraChannel::Bottom => self.bottom_light.0 = enabled,
+        }
+        Ok(())
+    }
+
+    fn is_enabled(&self, channel: CameraChannel) -> bool {
+        match channel {
+            CameraChannel::Top => self.top_light.0,
+            CameraChannel::Bottom => self.bottom_light.0,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,6 +395,15 @@ mod tests {
 
         sim.set_vacuum(false)?;
         assert!(!sim.is_vacuum_active());
+
+        // Independent top and bottom ring-light state
+        sim.set_brightness(CameraChannel::Top, 200)?;
+        sim.set_enabled(CameraChannel::Top, true)?;
+        sim.set_brightness(CameraChannel::Bottom, 120)?;
+        assert!(sim.is_enabled(CameraChannel::Top));
+        assert!(!sim.is_enabled(CameraChannel::Bottom));
+        assert_eq!(sim.brightness(CameraChannel::Top), 200);
+        assert_eq!(sim.brightness(CameraChannel::Bottom), 120);
         Ok(())
     }
 }
