@@ -20,7 +20,8 @@ Fast, deterministic, cross-platform Pick-and-Place (SMT) controller written in R
 | `crates/hal` | Hardware traits (`MotionController`, cameras, actuators) + simulator |
 | `crates/storage` | Deterministic JSON project save/load and importers |
 | `crates/mcp` | MCP adapter exposing engine/HAL tools for AI agents |
-| `crates/app` | Top-level application composition |
+| `crates/app` | Top-level application composition and `egui` UI |
+| `apps/fastpnp-desktop` | Graphical desktop application (`eframe` / `egui`) |
 | `apps/fastpnp-cli` | CLI launcher and headless runner |
 
 ## Quick Start
@@ -28,7 +29,7 @@ Fast, deterministic, cross-platform Pick-and-Place (SMT) controller written in R
 ```sh
 cargo build --workspace
 cargo test --workspace
-cargo run -p fastpnp-cli
+cargo run -p fastpnp-desktop
 ```
 
 ## Contributing

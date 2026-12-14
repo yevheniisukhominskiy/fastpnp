@@ -1,0 +1,836 @@
+//! Left sidebar matching OpenPnP: Dual Camera Reticle Viewports + Machine Jog Control Panel.
+
+use crate::canvas::board_to_machine;
+use crate::theme::{
+    stroke, ACCENT_CYAN, ACCENT_EMERALD, BG_PANEL, BG_WIDGET, BORDER_SUBTLE, COPPER_GOLD,
+    RETICLE_RED, TEXT_MUTED,
+};
+use egui::{
+    Align2, Color32, ColorImage, CornerRadius, FontId, Pos2, Rect, RichText, Sense, StrokeKind,
+    TextureHandle, TextureOptions, Ui, Vec2,
+};
+use fastpnp_engine::Project;
+use fastpnp_hal::{
+    Actuator, Camera, CameraChannel, Light, MotionController, SimulatedCamera, SimulatedController,
+};
+use fastpnp_units::{Deg, Location, Mm};
+
+/// Display arrangement for the left-hand camera viewports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CameraLayout {
+    /// Stack Top camera above Bottom camera (OpenPnP classic layout).
+    ShowBothStacked,
+    /// Show only the Top downward-looking camera.
+    TopOnly,
+    /// Show only the Bottom upward-looking camera.
+    BottomOnly,
+}
+
+impl CameraLayout {
+    fn label(self) -> &'static str {
+        match self {
+            Self::ShowBothStacked => "Show All Stacked",
+            Self::TopOnly => "Top Camera Only",
+            Self::BottomOnly => "Bottom Camera Only",
+        }
+    }
+}
+
+/// Active sub-tab in the bottom-left Machine Controls panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MachineControlTab {
+    /// XY/Z/C D-pad, distance step selector, and speed % slider.
+    Motion,
+    /// Vacuum valve and top/bottom ring-light controls.
+    Actuators,
+    /// Safe Z and soft limit status.
+    Safety,
+}
+
+/// State owned by the left sidebar (cameras, GPU textures, jog step/speed).
+pub struct LeftSidebarState {
+    /// Selected camera viewport layout.
+    pub camera_layout: CameraLayout,
+    /// Simulated Top camera instance.
+    pub top_cam: Option<SimulatedCamera>,
+    /// Simulated Bottom camera instance.
+    pub bottom_cam: Option<SimulatedCamera>,
+    /// Cached `egui` GPU texture for Top camera.
+    pub top_tex: Option<TextureHandle>,
+    /// Cached `egui` GPU texture for Bottom camera.
+    pub bottom_tex: Option<TextureHandle>,
+    /// Active sub-tab in Machine Control.
+    pub control_tab: MachineControlTab,
+    /// Selected jog increment in mm (for XYZ) or degrees (for C).
+    pub jog_step: f64,
+    /// Jog speed percentage (`5.0..=100.0` of `250 mm/s`).
+    pub speed_percent: f32,
+    /// Safe travel Z height in mm.
+    pub safe_z_mm: f64,
+}
+
+impl Default for LeftSidebarState {
+    fn default() -> Self {
+        Self {
+            camera_layout: CameraLayout::ShowBothStacked,
+            top_cam: SimulatedCamera::new(CameraChannel::Top, 180, 135).ok(),
+            bottom_cam: SimulatedCamera::new(CameraChannel::Bottom, 180, 135).ok(),
+            top_tex: None,
+            bottom_tex: None,
+            control_tab: MachineControlTab::Motion,
+            jog_step: 10.0,
+            speed_percent: 65.0,
+            safe_z_mm: 5.0,
+        }
+    }
+}
+
+impl LeftSidebarState {
+    /// Effective travel speed in `mm/s` computed from `speed_percent`.
+    pub fn effective_speed_mm_s(&self) -> f64 {
+        (f64::from(self.speed_percent) / 100.0 * 250.0).max(5.0)
+    }
+}
+
+/// Render the complete OpenPnP-style left sidebar (Cameras on top, Machine Controls below).
+pub fn render_left_sidebar(
+    ui: &mut Ui,
+    state: &mut LeftSidebarState,
+    project: &Project,
+    controller: &mut SimulatedController,
+    logs: &mut Vec<String>,
+) {
+    // 1. Cameras Section Header & Layout ComboBox
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Cameras").strong());
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            egui::ComboBox::from_id_salt("camera_layout_combo")
+                .selected_text(state.camera_layout.label())
+                .width(175.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut state.camera_layout,
+                        CameraLayout::ShowBothStacked,
+                        CameraLayout::ShowBothStacked.label(),
+                    );
+                    ui.selectable_value(
+                        &mut state.camera_layout,
+                        CameraLayout::TopOnly,
+                        CameraLayout::TopOnly.label(),
+                    );
+                    ui.selectable_value(
+                        &mut state.camera_layout,
+                        CameraLayout::BottomOnly,
+                        CameraLayout::BottomOnly.label(),
+                    );
+                });
+        });
+    });
+
+    // Update Top camera synthetic marker offset based on nearest board target to live head XY.
+    update_top_camera_tracking(state, project, controller.position());
+    update_bottom_camera_tracking(state, controller);
+
+    // Reserve fixed height at bottom for Machine Control panel (~275 px) so cameras share remaining height cleanly.
+    let total_avail = ui.available_height();
+    let control_panel_h = 278.0_f32;
+    let cams_total_h = (total_avail - control_panel_h - 14.0).max(180.0);
+
+    match state.camera_layout {
+        CameraLayout::ShowBothStacked => {
+            let each_h = ((cams_total_h - 6.0) * 0.5).max(85.0);
+            render_single_camera_viewport(
+                ui,
+                each_h,
+                "Top",
+                CameraChannel::Top,
+                state.top_cam.as_mut(),
+                &mut state.top_tex,
+                controller,
+            );
+            render_single_camera_viewport(
+                ui,
+                each_h,
+                "Bottom",
+                CameraChannel::Bottom,
+                state.bottom_cam.as_mut(),
+                &mut state.bottom_tex,
+                controller,
+            );
+        }
+        CameraLayout::TopOnly => {
+            render_single_camera_viewport(
+                ui,
+                cams_total_h,
+                "Top",
+                CameraChannel::Top,
+                state.top_cam.as_mut(),
+                &mut state.top_tex,
+                controller,
+            );
+        }
+        CameraLayout::BottomOnly => {
+            render_single_camera_viewport(
+                ui,
+                cams_total_h,
+                "Bottom",
+                CameraChannel::Bottom,
+                state.bottom_cam.as_mut(),
+                &mut state.bottom_tex,
+                controller,
+            );
+        }
+    }
+
+    ui.add_space(4.0);
+    ui.separator();
+
+    // 2. Machine Control Panel (Bottom-Left)
+    render_machine_control_panel(ui, state, controller, logs);
+}
+
+fn update_top_camera_tracking(state: &mut LeftSidebarState, project: &Project, head_pos: Location) {
+    let Some(cam) = state.top_cam.as_mut() else {
+        return;
+    };
+
+    // Find nearest fiducial, placement, or feeder pocket in machine XY.
+    let mut best_dx_mm = 999.0_f64;
+    let mut best_dy_mm = 999.0_f64;
+    let mut best_dist_sq = f64::MAX;
+
+    let origin = project.board.origin;
+    for fid in &project.board.fiducials {
+        let m = board_to_machine(origin, fid.location);
+        let dx = m.x.0 - head_pos.x.0;
+        let dy = m.y.0 - head_pos.y.0;
+        let d2 = dx * dx + dy * dy;
+        if d2 < best_dist_sq {
+            best_dist_sq = d2;
+            best_dx_mm = dx;
+            best_dy_mm = dy;
+        }
+    }
+    for p in &project.board.placements {
+        let m = board_to_machine(origin, p.location);
+        let dx = m.x.0 - head_pos.x.0;
+        let dy = m.y.0 - head_pos.y.0;
+        let d2 = dx * dx + dy * dy;
+        if d2 < best_dist_sq {
+            best_dist_sq = d2;
+            best_dx_mm = dx;
+            best_dy_mm = dy;
+        }
+    }
+    for f in &project.feeders {
+        let rad = f.direction_deg.0.to_radians();
+        let dist = (f.current_index as f64) * f.pitch_mm.0;
+        let fx = f.start_pos.x.0 + dist * rad.cos();
+        let fy = f.start_pos.y.0 + dist * rad.sin();
+        let dx = fx - head_pos.x.0;
+        let dy = fy - head_pos.y.0;
+        let d2 = dx * dx + dy * dy;
+        if d2 < best_dist_sq {
+            best_dist_sq = d2;
+            best_dx_mm = dx;
+            best_dy_mm = dy;
+        }
+    }
+
+    // Scale 1 mm = 14 px in simulated camera FOV; Y+ in machine moves feature up (negative screen Y).
+    let px_x = (best_dx_mm * 14.0).round().clamp(-300.0, 300.0) as i32;
+    let px_y = (-best_dy_mm * 14.0).round().clamp(-300.0, 300.0) as i32;
+    cam.set_marker_offset(px_x, px_y);
+}
+
+fn update_bottom_camera_tracking(state: &mut LeftSidebarState, controller: &SimulatedController) {
+    let Some(cam) = state.bottom_cam.as_mut() else {
+        return;
+    };
+    // Show part centered in bottom camera when vacuum holds a component; move off-frame when empty.
+    if controller.is_vacuum_active() {
+        cam.set_marker_offset(0, 0);
+    } else {
+        cam.set_marker_offset(400, 400);
+    }
+}
+
+fn render_single_camera_viewport(
+    ui: &mut Ui,
+    height: f32,
+    badge_label: &str,
+    channel: CameraChannel,
+    camera: Option<&mut SimulatedCamera>,
+    tex_slot: &mut Option<TextureHandle>,
+    controller: &mut SimulatedController,
+) {
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+
+    // Capture & upload synthetic camera frame into GPU texture
+    if let Some(cam) = camera {
+        if let Ok(frame) = cam.capture_frame() {
+            let color_img = ColorImage::from_rgba_unmultiplied(
+                [frame.width as usize, frame.height as usize],
+                &frame.rgba,
+            );
+            let tex_name = format!("sim_cam_{badge_label}");
+            match tex_slot {
+                Some(handle) => handle.set(color_img, TextureOptions::NEAREST),
+                None => {
+                    *tex_slot = Some(ui.ctx().load_texture(
+                        tex_name,
+                        color_img,
+                        TextureOptions::NEAREST,
+                    ));
+                }
+            }
+        }
+    }
+
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, CornerRadius::same(4), Color32::from_rgb(38, 40, 44));
+
+    if let Some(tex) = tex_slot.as_ref() {
+        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        // Dim slightly if ring-light is turned off
+        let light_on = controller.is_enabled(channel);
+        let tint = if light_on {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(155, 160, 170)
+        };
+        painter.image(tex.id(), rect, uv, tint);
+    }
+
+    // OpenPnP Optical Reticle Overlay:
+    // - Red horizontal & vertical crosshair lines
+    // - Cyan top orientation line + orientation circle
+    // - Center red circle + gray square
+    let center = rect.center();
+    painter.line_segment(
+        [
+            Pos2::new(rect.left(), center.y),
+            Pos2::new(rect.right(), center.y),
+        ],
+        stroke(1.2, RETICLE_RED),
+    );
+    painter.line_segment(
+        [
+            Pos2::new(center.x, center.y),
+            Pos2::new(center.x, rect.bottom()),
+        ],
+        stroke(1.2, RETICLE_RED),
+    );
+    // Cyan upper half-axis + upper reference circle (exact OpenPnP signature!)
+    painter.line_segment(
+        [
+            Pos2::new(center.x, rect.top()),
+            Pos2::new(center.x, center.y),
+        ],
+        stroke(1.3, ACCENT_CYAN),
+    );
+    let upper_circle_center = Pos2::new(center.x, rect.top() + rect.height() * 0.17);
+    painter.circle_stroke(
+        upper_circle_center,
+        11.0,
+        stroke(1.0, Color32::from_rgba_unmultiplied(180, 190, 205, 130)),
+    );
+
+    // Center gray bounding box + red reticle circle
+    let box_rect = Rect::from_center_size(center, Vec2::splat(30.0));
+    painter.rect_stroke(
+        box_rect,
+        CornerRadius::ZERO,
+        stroke(1.0, Color32::from_rgba_unmultiplied(190, 198, 210, 150)),
+        StrokeKind::Inside,
+    );
+    painter.circle_stroke(center, 11.5, stroke(1.3, RETICLE_RED));
+
+    // Top-right ring-light toggle button
+    let light_rect = Rect::from_min_size(
+        Pos2::new(rect.right() - 30.0, rect.top() + 6.0),
+        Vec2::splat(24.0),
+    );
+    let light_on = controller.is_enabled(channel);
+    let light_hovered = response.hover_pos().is_some_and(|p| light_rect.contains(p));
+    painter.rect_filled(
+        light_rect,
+        CornerRadius::same(12),
+        if light_on {
+            Color32::from_rgba_unmultiplied(234, 179, 8, 65)
+        } else {
+            Color32::from_rgba_unmultiplied(15, 17, 21, 170)
+        },
+    );
+    painter.circle_stroke(
+        light_rect.center(),
+        8.0,
+        stroke(
+            1.3,
+            if light_on {
+                COPPER_GOLD
+            } else if light_hovered {
+                ACCENT_CYAN
+            } else {
+                TEXT_MUTED
+            },
+        ),
+    );
+    painter.text(
+        light_rect.center(),
+        Align2::CENTER_CENTER,
+        "*",
+        FontId::monospace(14.0),
+        if light_on { COPPER_GOLD } else { TEXT_MUTED },
+    );
+    if light_hovered && response.clicked() {
+        let _ = controller.set_enabled(channel, !light_on);
+        if !light_on && controller.brightness(channel) == 0 {
+            let _ = controller.set_brightness(channel, 200);
+        }
+    }
+
+    // Bottom-left camera badge (`Top` / `Bottom`) matching OpenPnP screenshot
+    let badge_rect = Rect::from_min_size(
+        Pos2::new(rect.left() + 8.0, rect.bottom() - 26.0),
+        Vec2::new(54.0, 20.0),
+    );
+    painter.rect_filled(
+        badge_rect,
+        CornerRadius::same(4),
+        Color32::from_rgba_unmultiplied(15, 17, 21, 225),
+    );
+    painter.rect_stroke(
+        badge_rect,
+        CornerRadius::same(4),
+        stroke(1.0, BORDER_SUBTLE),
+        StrokeKind::Inside,
+    );
+    painter.text(
+        badge_rect.center(),
+        Align2::CENTER_CENTER,
+        badge_label,
+        FontId::proportional(11.5),
+        Color32::WHITE,
+    );
+
+    // Subtle viewport border
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        stroke(1.0, BORDER_SUBTLE),
+        StrokeKind::Inside,
+    );
+}
+
+fn render_machine_control_panel(
+    ui: &mut Ui,
+    state: &mut LeftSidebarState,
+    controller: &mut SimulatedController,
+    logs: &mut Vec<String>,
+) {
+    ui.label(RichText::new("Machine Controls").strong());
+
+    // Active Nozzle / Head pill (like OpenPnP dropdown)
+    egui::Frame::NONE
+        .fill(BG_PANEL)
+        .stroke(stroke(1.0, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Nozzle: N1 - N0402  (Head: H1)")
+                        .monospace()
+                        .size(11.5),
+                );
+            });
+        });
+
+    // Sub-tabs: Motion | Actuators | Safety
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut state.control_tab, MachineControlTab::Motion, "Motion");
+        ui.selectable_value(
+            &mut state.control_tab,
+            MachineControlTab::Actuators,
+            "Actuators",
+        );
+        ui.selectable_value(&mut state.control_tab, MachineControlTab::Safety, "Safety");
+    });
+
+    match state.control_tab {
+        MachineControlTab::Motion => render_motion_dpad(ui, state, controller, logs),
+        MachineControlTab::Actuators => render_actuators_subtab(ui, controller, logs),
+        MachineControlTab::Safety => {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("Safe Z Height (mm):");
+                ui.add(
+                    egui::DragValue::new(&mut state.safe_z_mm)
+                        .speed(0.2)
+                        .range(0.0..=30.0),
+                );
+            });
+            ui.label(
+                RichText::new("Simulator soft limits active. Homing required before jogging.")
+                    .small()
+                    .color(TEXT_MUTED),
+            );
+        }
+    }
+}
+
+fn render_motion_dpad(
+    ui: &mut Ui,
+    state: &mut LeftSidebarState,
+    controller: &mut SimulatedController,
+    logs: &mut Vec<String>,
+) {
+    let speed = state.effective_speed_mm_s();
+    let step = state.jog_step;
+    let target_base = controller.target_position();
+
+    ui.horizontal(|ui| {
+        // Column 1: Power & Home buttons
+        ui.vertical(|ui| {
+            let homed = controller.is_homed();
+            let home_btn =
+                egui::Button::new(RichText::new("Home").strong()).min_size(Vec2::new(48.0, 30.0));
+            if ui
+                .add(home_btn)
+                .on_hover_text("Home all machine axes (G28)")
+                .clicked()
+            {
+                if let Err(e) = controller.home() {
+                    logs.push(format!("ERROR: Home failed: {e}"));
+                } else {
+                    logs.push("Machine homed to (0, 0, 0, 0)".to_string());
+                }
+            }
+
+            ui.add_space(6.0);
+            let pwr_color = if homed {
+                ACCENT_EMERALD
+            } else {
+                Color32::from_rgb(120, 130, 145)
+            };
+            let pwr_btn = egui::Button::new(
+                RichText::new(if homed { "ON" } else { "ARM" })
+                    .strong()
+                    .color(Color32::WHITE),
+            )
+            .fill(if homed {
+                Color32::from_rgb(21, 128, 61)
+            } else {
+                BG_WIDGET
+            })
+            .stroke(stroke(1.2, pwr_color))
+            .min_size(Vec2::new(48.0, 34.0));
+            if ui
+                .add(pwr_btn)
+                .on_hover_text("Arm / Home simulated controller")
+                .clicked()
+            {
+                let _ = controller.home();
+                logs.push("Controller armed & homed".to_string());
+            }
+        });
+
+        ui.add_space(4.0);
+
+        // Column 2: X/Y D-Pad + C rotation row
+        ui.vertical(|ui| {
+            ui.label(RichText::new("   X / Y").small().color(TEXT_MUTED));
+            let btn_sz = Vec2::splat(29.0);
+
+            egui::Grid::new("xy_dpad_grid")
+                .spacing(Vec2::splat(4.0))
+                .show(ui, |ui| {
+                    ui.label("");
+                    if ui
+                        .add(egui::Button::new("Y+").min_size(btn_sz))
+                        .on_hover_text("Jog Y+ (North)")
+                        .clicked()
+                    {
+                        jog_to(
+                            controller,
+                            Location {
+                                y: Mm(target_base.y.0 + step),
+                                ..target_base
+                            },
+                            speed,
+                            logs,
+                        );
+                    }
+                    ui.label("");
+                    ui.end_row();
+
+                    if ui
+                        .add(egui::Button::new("X-").min_size(btn_sz))
+                        .on_hover_text("Jog X- (West)")
+                        .clicked()
+                    {
+                        jog_to(
+                            controller,
+                            Location {
+                                x: Mm(target_base.x.0 - step),
+                                ..target_base
+                            },
+                            speed,
+                            logs,
+                        );
+                    }
+                    if ui
+                        .add(egui::Button::new("P").min_size(btn_sz))
+                        .on_hover_text("Park XY at (0, 0)")
+                        .clicked()
+                    {
+                        jog_to(
+                            controller,
+                            Location {
+                                x: Mm(0.0),
+                                y: Mm(0.0),
+                                z: Mm(state.safe_z_mm),
+                                ..target_base
+                            },
+                            speed,
+                            logs,
+                        );
+                    }
+                    if ui
+                        .add(egui::Button::new("X+").min_size(btn_sz))
+                        .on_hover_text("Jog X+ (East)")
+                        .clicked()
+                    {
+                        jog_to(
+                            controller,
+                            Location {
+                                x: Mm(target_base.x.0 + step),
+                                ..target_base
+                            },
+                            speed,
+                            logs,
+                        );
+                    }
+                    ui.end_row();
+
+                    ui.label("");
+                    if ui
+                        .add(egui::Button::new("Y-").min_size(btn_sz))
+                        .on_hover_text("Jog Y- (South)")
+                        .clicked()
+                    {
+                        jog_to(
+                            controller,
+                            Location {
+                                y: Mm(target_base.y.0 - step),
+                                ..target_base
+                            },
+                            speed,
+                            logs,
+                        );
+                    }
+                    ui.label("");
+                    ui.end_row();
+                });
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("C").small().color(TEXT_MUTED));
+                let c_sz = Vec2::new(28.0, 24.0);
+                if ui
+                    .add(egui::Button::new("C-").min_size(c_sz))
+                    .on_hover_text("Rotate nozzle CCW")
+                    .clicked()
+                {
+                    jog_to(
+                        controller,
+                        Location {
+                            rotation: Deg(target_base.rotation.0 - step),
+                            ..target_base
+                        },
+                        speed,
+                        logs,
+                    );
+                }
+                if ui
+                    .add(egui::Button::new("0°").min_size(c_sz))
+                    .on_hover_text("Reset C rotation to 0°")
+                    .clicked()
+                {
+                    jog_to(
+                        controller,
+                        Location {
+                            rotation: Deg(0.0),
+                            ..target_base
+                        },
+                        speed,
+                        logs,
+                    );
+                }
+                if ui
+                    .add(egui::Button::new("C+").min_size(c_sz))
+                    .on_hover_text("Rotate nozzle CW")
+                    .clicked()
+                {
+                    jog_to(
+                        controller,
+                        Location {
+                            rotation: Deg(target_base.rotation.0 + step),
+                            ..target_base
+                        },
+                        speed,
+                        logs,
+                    );
+                }
+            });
+        });
+
+        // Column 3: Z Axis
+        ui.vertical(|ui| {
+            ui.label(RichText::new("  Z").small().color(TEXT_MUTED));
+            let btn_sz = Vec2::splat(29.0);
+            if ui
+                .add(egui::Button::new("Z+").min_size(btn_sz))
+                .on_hover_text("Raise Z")
+                .clicked()
+            {
+                jog_to(
+                    controller,
+                    Location {
+                        z: Mm(target_base.z.0 + step),
+                        ..target_base
+                    },
+                    speed,
+                    logs,
+                );
+            }
+            if ui
+                .add(egui::Button::new("SZ").min_size(btn_sz))
+                .on_hover_text("Move to Safe Z")
+                .clicked()
+            {
+                jog_to(
+                    controller,
+                    Location {
+                        z: Mm(state.safe_z_mm),
+                        ..target_base
+                    },
+                    speed,
+                    logs,
+                );
+            }
+            if ui
+                .add(egui::Button::new("Z-").min_size(btn_sz))
+                .on_hover_text("Lower Z")
+                .clicked()
+            {
+                jog_to(
+                    controller,
+                    Location {
+                        z: Mm(target_base.z.0 - step),
+                        ..target_base
+                    },
+                    speed,
+                    logs,
+                );
+            }
+        });
+
+        ui.add_space(4.0);
+
+        // Column 4: Distance Step Presets (`100`, `10`, `1.0`, `0.1`, `0.01` mm/deg)
+        ui.vertical(|ui| {
+            ui.label(RichText::new("Step [mm]").small().color(TEXT_MUTED));
+            for &(val, label) in &[
+                (100.0, "100"),
+                (10.0, "10"),
+                (1.0, "1.0"),
+                (0.1, "0.1"),
+                (0.01, "0.01"),
+            ] {
+                let selected = (state.jog_step - val).abs() < 1e-6;
+                if ui
+                    .add_sized([44.0, 20.0], egui::SelectableLabel::new(selected, label))
+                    .clicked()
+                {
+                    state.jog_step = val;
+                }
+            }
+        });
+
+        // Column 5: Speed % Vertical Slider
+        ui.vertical(|ui| {
+            ui.label(RichText::new("Spd %").small().color(TEXT_MUTED));
+            ui.add(
+                egui::Slider::new(&mut state.speed_percent, 5.0..=100.0)
+                    .vertical()
+                    .show_value(false),
+            );
+            ui.label(
+                RichText::new(format!("{:.0}%", state.speed_percent))
+                    .monospace()
+                    .size(10.5),
+            );
+        });
+    });
+}
+
+fn render_actuators_subtab(
+    ui: &mut Ui,
+    controller: &mut SimulatedController,
+    logs: &mut Vec<String>,
+) {
+    ui.add_space(4.0);
+    let vac = controller.is_vacuum_active();
+    ui.horizontal(|ui| {
+        ui.label("Nozzle Vacuum:");
+        let btn = egui::Button::new(if vac { "VACUUM ON" } else { "VACUUM OFF" }).fill(if vac {
+            Color32::from_rgb(21, 128, 61)
+        } else {
+            BG_WIDGET
+        });
+        if ui.add(btn).clicked() {
+            let _ = controller.set_vacuum(!vac);
+            logs.push(format!(
+                "Nozzle vacuum switched {}",
+                if !vac { "ON" } else { "OFF" }
+            ));
+        }
+    });
+
+    for (channel, name) in [
+        (CameraChannel::Top, "Top Ring Light"),
+        (CameraChannel::Bottom, "Bottom Ring Light"),
+    ] {
+        let mut enabled = controller.is_enabled(channel);
+        let mut bright = i32::from(controller.brightness(channel));
+        ui.horizontal(|ui| {
+            if ui.checkbox(&mut enabled, name).changed() {
+                let _ = controller.set_enabled(channel, enabled);
+            }
+            if ui
+                .add(egui::Slider::new(&mut bright, 0..=255).text("PWM"))
+                .changed()
+            {
+                let _ = controller.set_brightness(channel, bright.clamp(0, 255) as u8);
+            }
+        });
+    }
+}
+
+fn jog_to(
+    controller: &mut SimulatedController,
+    target: Location,
+    speed_mm_s: f64,
+    logs: &mut Vec<String>,
+) {
+    if !controller.is_homed() {
+        let _ = controller.home();
+        logs.push("Auto-homed simulator before manual jog".to_string());
+    }
+    if let Err(err) = controller.move_to(target, speed_mm_s) {
+        logs.push(format!("Jog error: {err}"));
+    }
+}
