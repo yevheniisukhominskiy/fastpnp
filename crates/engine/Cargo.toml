@@ -1,0 +1,13 @@
+[package]
+name = "fastpnp-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+fastpnp-units.workspace = true
+serde.workspace = true
+thiserror.workspace = true

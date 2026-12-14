@@ -1,0 +1,23 @@
+# Legacy reference & template folders (hidden from public repo)
+old/
+tamplate/
+
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+Cargo.lock
+
+# Environment & local secrets
+.env
+.env.*
+
+# Logs & temporary files
+*.log
+*.tmp
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

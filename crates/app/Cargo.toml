@@ -1,0 +1,13 @@
+[package]
+name = "fastpnp-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+fastpnp-engine.workspace = true
+fastpnp-hal.workspace = true
+fastpnp-units.workspace = true
