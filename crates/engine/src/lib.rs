@@ -1,4 +1,4 @@
-//! Core domain model, commands, validation, and job state for FastPnP.
+//! Core domain model, commands, validation, undo/redo, and job state for FastPnP.
 //!
 //! This crate has no UI and no direct hardware I/O.
 
@@ -6,7 +6,7 @@ use fastpnp_units::{Deg, Location, Mm};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Errors returned by engine commands.
+/// Errors returned by engine commands and undo/redo operations.
 #[derive(Debug, Clone, PartialEq, Error)]
 pub enum EngineError {
     /// Attempted to add a package with an ID that already exists.
@@ -49,6 +49,13 @@ pub enum EngineError {
     /// Referenced fiducial ID does not exist.
     #[error("fiducial '{0}' not found")]
     FiducialNotFound(String),
+
+    /// Undo requested when the undo stack is empty.
+    #[error("nothing to undo")]
+    NothingToUndo,
+    /// Redo requested when the redo stack is empty.
+    #[error("nothing to redo")]
+    NothingToRedo,
 }
 
 /// Physical component footprint / body geometry.
@@ -162,7 +169,7 @@ pub struct Project {
     pub job_state: JobState,
 }
 
-/// Commands that mutate the project state.
+/// Commands that mutate the project state (or navigate undo/redo history).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Command {
     /// Register a new package definition.
@@ -201,12 +208,132 @@ pub enum Command {
 
     /// Transition the current job execution state.
     SetJobState(JobState),
+
+    /// Revert the most recent mutating command.
+    Undo,
+    /// Reapply the most recently undone command.
+    Redo,
 }
 
-/// Stateful engine owning the authoritative project document.
+/// Internal inverse operation preserving exact item order on undo.
+#[derive(Debug, Clone)]
+enum UndoAction {
+    RemovePackageAt(usize),
+    RestorePackage { index: usize, package: Package },
+    InsertPackage { index: usize, package: Package },
+
+    RemovePartAt(usize),
+    RestorePart { index: usize, part: Part },
+    InsertPart { index: usize, part: Part },
+
+    RemoveFeederAt(usize),
+    RestoreFeeder { index: usize, feeder: StripFeeder },
+    InsertFeeder { index: usize, feeder: StripFeeder },
+
+    RestoreBoardOrigin(Location),
+
+    RemovePlacementAt(usize),
+    InsertPlacement { index: usize, placement: Placement },
+
+    RemoveFiducialAt(usize),
+    InsertFiducial { index: usize, fiducial: Fiducial },
+
+    RestoreJobState(JobState),
+}
+
+impl UndoAction {
+    /// Apply this inverse action to `project` to restore its exact prior state.
+    fn apply(self, project: &mut Project) {
+        match self {
+            Self::RemovePackageAt(index) => {
+                if index < project.packages.len() {
+                    project.packages.remove(index);
+                }
+            }
+            Self::RestorePackage { index, package } => {
+                if let Some(slot) = project.packages.get_mut(index) {
+                    *slot = package;
+                }
+            }
+            Self::InsertPackage { index, package } => {
+                let pos = index.min(project.packages.len());
+                project.packages.insert(pos, package);
+            }
+
+            Self::RemovePartAt(index) => {
+                if index < project.parts.len() {
+                    project.parts.remove(index);
+                }
+            }
+            Self::RestorePart { index, part } => {
+                if let Some(slot) = project.parts.get_mut(index) {
+                    *slot = part;
+                }
+            }
+            Self::InsertPart { index, part } => {
+                let pos = index.min(project.parts.len());
+                project.parts.insert(pos, part);
+            }
+
+            Self::RemoveFeederAt(index) => {
+                if index < project.feeders.len() {
+                    project.feeders.remove(index);
+                }
+            }
+            Self::RestoreFeeder { index, feeder } => {
+                if let Some(slot) = project.feeders.get_mut(index) {
+                    *slot = feeder;
+                }
+            }
+            Self::InsertFeeder { index, feeder } => {
+                let pos = index.min(project.feeders.len());
+                project.feeders.insert(pos, feeder);
+            }
+
+            Self::RestoreBoardOrigin(origin) => {
+                project.board.origin = origin;
+            }
+
+            Self::RemovePlacementAt(index) => {
+                if index < project.board.placements.len() {
+                    project.board.placements.remove(index);
+                }
+            }
+            Self::InsertPlacement { index, placement } => {
+                let pos = index.min(project.board.placements.len());
+                project.board.placements.insert(pos, placement);
+            }
+
+            Self::RemoveFiducialAt(index) => {
+                if index < project.board.fiducials.len() {
+                    project.board.fiducials.remove(index);
+                }
+            }
+            Self::InsertFiducial { index, fiducial } => {
+                let pos = index.min(project.board.fiducials.len());
+                project.board.fiducials.insert(pos, fiducial);
+            }
+
+            Self::RestoreJobState(state) => {
+                project.job_state = state;
+            }
+        }
+    }
+}
+
+/// Recorded command paired with its exact inverse action.
+#[derive(Debug, Clone)]
+struct HistoryEntry {
+    forward: Command,
+    inverse: UndoAction,
+}
+
+/// Stateful engine owning the authoritative project document and undo/redo history.
 #[derive(Debug, Default)]
 pub struct Engine {
     project: Project,
+    undo_stack: Vec<HistoryEntry>,
+    redo_stack: Vec<HistoryEntry>,
 }
 
 impl Engine {
@@ -222,44 +349,129 @@ impl Engine {
                 name,
                 ..Project::default()
             },
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
         }
     }
 
-    /// Read-only access to the current project.
+    /// Read-only access to the current project. Does not modify undo/redo history.
     pub fn project(&self) -> &Project {
         &self.project
     }
 
-    /// Execute a command against the project, validating all cross-entity references.
+    /// Returns `true` if there is at least one command that can be undone.
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    /// Returns `true` if there is at least one command that can be redone.
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    /// Number of commands currently in the undo history stack.
+    pub fn undo_len(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    /// Number of commands currently in the redo history stack.
+    pub fn redo_len(&self) -> usize {
+        self.redo_stack.len()
+    }
+
+    /// Clear both undo and redo history stacks without modifying the project.
+    pub fn clear_history(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+    }
+
+    /// Revert the most recent mutating command.
+    ///
+    /// Returns [`EngineError::NothingToUndo`] if the undo stack is empty.
+    pub fn undo(&mut self) -> Result<(), EngineError> {
+        let entry = self.undo_stack.pop().ok_or(EngineError::NothingToUndo)?;
+        let forward = entry.forward;
+        entry.inverse.apply(&mut self.project);
+        // `inverse` inside `redo_stack` will be recomputed upon `redo()`.
+        self.redo_stack.push(HistoryEntry {
+            forward,
+            inverse: UndoAction::RestoreJobState(JobState::Idle),
+        });
+        Ok(())
+    }
+
+    /// Reapply the most recently undone command.
+    ///
+    /// Returns [`EngineError::NothingToRedo`] if the redo stack is empty.
+    pub fn redo(&mut self) -> Result<(), EngineError> {
+        let entry = self.redo_stack.pop().ok_or(EngineError::NothingToRedo)?;
+        let inverse = self.apply_mutation(entry.forward.clone())?;
+        self.undo_stack.push(HistoryEntry {
+            forward: entry.forward,
+            inverse,
+        });
+        Ok(())
+    }
+
+    /// Execute a command against the project, recording mutating operations in undo history.
+    ///
+    /// Failed commands leave both project state and undo/redo history untouched.
     pub fn execute(&mut self, cmd: Command) -> Result<(), EngineError> {
+        match cmd {
+            Command::Undo => self.undo(),
+            Command::Redo => self.redo(),
+            mutation => {
+                let inverse = self.apply_mutation(mutation.clone())?;
+                self.undo_stack.push(HistoryEntry {
+                    forward: mutation,
+                    inverse,
+                });
+                self.redo_stack.clear();
+                Ok(())
+            }
+        }
+    }
+
+    /// Apply a non-history command and return its exact [`UndoAction`].
+    fn apply_mutation(&mut self, cmd: Command) -> Result<UndoAction, EngineError> {
         match cmd {
             Command::AddPackage(pkg) => {
                 if self.project.packages.iter().any(|x| x.id == pkg.id) {
                     return Err(EngineError::DuplicatePackage(pkg.id));
                 }
+                let index = self.project.packages.len();
                 self.project.packages.push(pkg);
-                Ok(())
+                Ok(UndoAction::RemovePackageAt(index))
             }
             Command::UpdatePackage(pkg) => {
-                let slot = self
+                let (index, slot) = self
                     .project
                     .packages
                     .iter_mut()
-                    .find(|x| x.id == pkg.id)
+                    .enumerate()
+                    .find(|(_, x)| x.id == pkg.id)
                     .ok_or_else(|| EngineError::PackageNotFound(pkg.id.clone()))?;
-                *slot = pkg;
-                Ok(())
+                let previous = std::mem::replace(slot, pkg);
+                Ok(UndoAction::RestorePackage {
+                    index,
+                    package: previous,
+                })
             }
             Command::RemovePackage { id } => {
                 if let Some(part) = self.project.parts.iter().find(|p| p.package_id == id) {
                     return Err(EngineError::PackageInUse(id, part.id.clone()));
                 }
-                let before = self.project.packages.len();
-                self.project.packages.retain(|x| x.id != id);
-                if self.project.packages.len() == before {
-                    return Err(EngineError::PackageNotFound(id));
-                }
-                Ok(())
+                let index = self
+                    .project
+                    .packages
+                    .iter()
+                    .position(|x| x.id == id)
+                    .ok_or(EngineError::PackageNotFound(id))?;
+                let removed = self.project.packages.remove(index);
+                Ok(UndoAction::InsertPackage {
+                    index,
+                    package: removed,
+                })
             }
 
             Command::AddPart(part) => {
@@ -274,8 +486,9 @@ impl Engine {
                 {
                     return Err(EngineError::PackageNotFound(part.package_id));
                 }
+                let index = self.project.parts.len();
                 self.project.parts.push(part);
-                Ok(())
+                Ok(UndoAction::RemovePartAt(index))
             }
             Command::UpdatePart(part) => {
                 if !self
@@ -286,25 +499,34 @@ impl Engine {
                 {
                     return Err(EngineError::PackageNotFound(part.package_id));
                 }
-                let slot = self
+                let (index, slot) = self
                     .project
                     .parts
                     .iter_mut()
-                    .find(|x| x.id == part.id)
+                    .enumerate()
+                    .find(|(_, x)| x.id == part.id)
                     .ok_or_else(|| EngineError::PartNotFound(part.id.clone()))?;
-                *slot = part;
-                Ok(())
+                let previous = std::mem::replace(slot, part);
+                Ok(UndoAction::RestorePart {
+                    index,
+                    part: previous,
+                })
             }
             Command::RemovePart { id } => {
                 if let Some(feeder) = self.project.feeders.iter().find(|f| f.part_id == id) {
                     return Err(EngineError::PartInUse(id, feeder.id.clone()));
                 }
-                let before = self.project.parts.len();
-                self.project.parts.retain(|x| x.id != id);
-                if self.project.parts.len() == before {
-                    return Err(EngineError::PartNotFound(id));
-                }
-                Ok(())
+                let index = self
+                    .project
+                    .parts
+                    .iter()
+                    .position(|x| x.id == id)
+                    .ok_or(EngineError::PartNotFound(id))?;
+                let removed = self.project.parts.remove(index);
+                Ok(UndoAction::InsertPart {
+                    index,
+                    part: removed,
+                })
             }
 
             Command::AddFeeder(feeder) => {
@@ -314,34 +536,44 @@ impl Engine {
                 if !self.project.parts.iter().any(|p| p.id == feeder.part_id) {
                     return Err(EngineError::PartNotFound(feeder.part_id));
                 }
+                let index = self.project.feeders.len();
                 self.project.feeders.push(feeder);
-                Ok(())
+                Ok(UndoAction::RemoveFeederAt(index))
             }
             Command::UpdateFeeder(feeder) => {
                 if !self.project.parts.iter().any(|p| p.id == feeder.part_id) {
                     return Err(EngineError::PartNotFound(feeder.part_id));
                 }
-                let slot = self
+                let (index, slot) = self
                     .project
                     .feeders
                     .iter_mut()
-                    .find(|x| x.id == feeder.id)
+                    .enumerate()
+                    .find(|(_, x)| x.id == feeder.id)
                     .ok_or_else(|| EngineError::FeederNotFound(feeder.id.clone()))?;
-                *slot = feeder;
-                Ok(())
+                let previous = std::mem::replace(slot, feeder);
+                Ok(UndoAction::RestoreFeeder {
+                    index,
+                    feeder: previous,
+                })
             }
             Command::RemoveFeeder { id } => {
-                let before = self.project.feeders.len();
-                self.project.feeders.retain(|x| x.id != id);
-                if self.project.feeders.len() == before {
-                    return Err(EngineError::FeederNotFound(id));
-                }
-                Ok(())
+                let index = self
+                    .project
+                    .feeders
+                    .iter()
+                    .position(|x| x.id == id)
+                    .ok_or(EngineError::FeederNotFound(id))?;
+                let removed = self.project.feeders.remove(index);
+                Ok(UndoAction::InsertFeeder {
+                    index,
+                    feeder: removed,
+                })
             }
 
             Command::SetBoardOrigin(origin) => {
-                self.project.board.origin = origin;
-                Ok(())
+                let previous = std::mem::replace(&mut self.project.board.origin, origin);
+                Ok(UndoAction::RestoreBoardOrigin(previous))
             }
 
             Command::AddPlacement(p) => {
@@ -354,41 +586,54 @@ impl Engine {
                 {
                     return Err(EngineError::DuplicatePlacement(p.designator));
                 }
+                let index = self.project.board.placements.len();
                 self.project.board.placements.push(p);
-                Ok(())
+                Ok(UndoAction::RemovePlacementAt(index))
             }
             Command::RemovePlacement { designator } => {
-                let before = self.project.board.placements.len();
-                self.project
+                let index = self
+                    .project
                     .board
                     .placements
-                    .retain(|x| x.designator != designator);
-                if self.project.board.placements.len() == before {
-                    return Err(EngineError::PlacementNotFound(designator));
-                }
-                Ok(())
+                    .iter()
+                    .position(|x| x.designator == designator)
+                    .ok_or(EngineError::PlacementNotFound(designator))?;
+                let removed = self.project.board.placements.remove(index);
+                Ok(UndoAction::InsertPlacement {
+                    index,
+                    placement: removed,
+                })
             }
 
             Command::AddFiducial(fid) => {
                 if self.project.board.fiducials.iter().any(|x| x.id == fid.id) {
                     return Err(EngineError::DuplicateFiducial(fid.id));
                 }
+                let index = self.project.board.fiducials.len();
                 self.project.board.fiducials.push(fid);
-                Ok(())
+                Ok(UndoAction::RemoveFiducialAt(index))
             }
             Command::RemoveFiducial { id } => {
-                let before = self.project.board.fiducials.len();
-                self.project.board.fiducials.retain(|x| x.id != id);
-                if self.project.board.fiducials.len() == before {
-                    return Err(EngineError::FiducialNotFound(id));
-                }
-                Ok(())
+                let index = self
+                    .project
+                    .board
+                    .fiducials
+                    .iter()
+                    .position(|x| x.id == id)
+                    .ok_or(EngineError::FiducialNotFound(id))?;
+                let removed = self.project.board.fiducials.remove(index);
+                Ok(UndoAction::InsertFiducial {
+                    index,
+                    fiducial: removed,
+                })
             }
 
             Command::SetJobState(state) => {
-                self.project.job_state = state;
-                Ok(())
+                let previous = std::mem::replace(&mut self.project.job_state, state);
+                Ok(UndoAction::RestoreJobState(previous))
             }
+
+            Command::Undo | Command::Redo => Err(EngineError::NothingToUndo),
         }
     }
 }
@@ -436,43 +681,37 @@ mod tests {
     fn package_part_feeder_crud_and_referential_integrity() -> Result<(), EngineError> {
         let mut engine = Engine::new("demo");
 
-        // Add package
         engine.execute(Command::AddPackage(sample_package("R0603")))?;
         assert_eq!(
             engine.execute(Command::AddPackage(sample_package("R0603"))),
             Err(EngineError::DuplicatePackage("R0603".to_string()))
         );
 
-        // Part with missing package fails
         assert_eq!(
             engine.execute(Command::AddPart(sample_part("R_10K", "MISSING"))),
             Err(EngineError::PackageNotFound("MISSING".to_string()))
         );
 
-        // Add valid part
         engine.execute(Command::AddPart(sample_part("R_10K", "R0603")))?;
         assert_eq!(
             engine.execute(Command::AddPart(sample_part("R_10K", "R0603"))),
             Err(EngineError::DuplicatePart("R_10K".to_string()))
         );
 
-        // Feeder with missing part fails
         assert_eq!(
             engine.execute(Command::AddFeeder(sample_feeder("F1", "MISSING"))),
             Err(EngineError::PartNotFound("MISSING".to_string()))
         );
 
-        // Add valid feeder
         engine.execute(Command::AddFeeder(sample_feeder("F1", "R_10K")))?;
         assert_eq!(
             engine.execute(Command::AddFeeder(sample_feeder("F1", "R_10K"))),
             Err(EngineError::DuplicateFeeder("F1".to_string()))
         );
 
-        // Update package, part, feeder
         let mut updated_pkg = sample_package("R0603");
         updated_pkg.thickness_mm = Mm(0.5);
-        engine.execute(Command::UpdatePackage(updated_pkg.clone()))?;
+        engine.execute(Command::UpdatePackage(updated_pkg))?;
         assert_eq!(engine.project().packages[0].thickness_mm, Mm(0.5));
 
         let mut updated_part = sample_part("R_10K", "R0603");
@@ -485,7 +724,6 @@ mod tests {
         engine.execute(Command::UpdateFeeder(updated_feeder))?;
         assert_eq!(engine.project().feeders[0].current_index, 3);
 
-        // Cannot remove package while part uses it, or part while feeder uses it
         assert_eq!(
             engine.execute(Command::RemovePackage {
                 id: "R0603".to_string()
@@ -505,7 +743,6 @@ mod tests {
             ))
         );
 
-        // Ordered removal succeeds
         engine.execute(Command::RemoveFeeder {
             id: "F1".to_string(),
         })?;
@@ -559,6 +796,77 @@ mod tests {
         })?;
         assert!(engine.project().board.fiducials.is_empty());
         assert!(engine.project().board.placements.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn undo_redo_restores_exact_state_and_ignores_queries_and_errors() -> Result<(), EngineError> {
+        let mut engine = Engine::new("undo-demo");
+        assert_eq!(engine.undo(), Err(EngineError::NothingToUndo));
+        assert_eq!(engine.redo(), Err(EngineError::NothingToRedo));
+
+        let initial = engine.project().clone();
+
+        // Add three placements so we can also verify positional removal restoration.
+        for des in ["R1", "R2", "R3"] {
+            engine.execute(Command::AddPlacement(Placement {
+                designator: des.to_string(),
+                package: "R0603".to_string(),
+                location: Location::default(),
+            }))?;
+        }
+        let three_placements = engine.project().clone();
+        assert_eq!(engine.undo_len(), 3);
+        assert!(!engine.can_redo());
+
+        // View-only queries do not pollute the undo stack.
+        let _ = engine.project();
+        let _ = engine.can_undo();
+        assert_eq!(engine.undo_len(), 3);
+
+        // Remove middle placement ("R2"), then undo: "R2" must return to index 1.
+        engine.execute(Command::RemovePlacement {
+            designator: "R2".to_string(),
+        })?;
+        assert_eq!(engine.project().board.placements.len(), 2);
+
+        engine.undo()?;
+        assert_eq!(engine.project(), &three_placements);
+        assert_eq!(engine.redo_len(), 1);
+
+        // Redo reapplies the removal of "R2".
+        engine.execute(Command::Redo)?;
+        assert_eq!(engine.project().board.placements.len(), 2);
+        assert!(!engine.can_redo());
+
+        // Undo back to three placements, then test failed command leaves redo stack intact.
+        engine.execute(Command::Undo)?;
+        assert_eq!(engine.redo_len(), 1);
+        assert!(engine
+            .execute(Command::AddPlacement(Placement {
+                designator: "R1".to_string(),
+                package: "R0603".to_string(),
+                location: Location::default(),
+            }))
+            .is_err());
+        assert_eq!(engine.redo_len(), 1);
+
+        // A new valid mutation clears the redo stack.
+        engine.execute(Command::SetBoardOrigin(Location {
+            x: Mm(5.0),
+            y: Mm(6.0),
+            z: Mm(0.0),
+            rotation: Deg(0.0),
+        }))?;
+        assert!(!engine.can_redo());
+
+        // Undo all 4 operations back to the exact initial project state.
+        while engine.can_undo() {
+            engine.undo()?;
+        }
+        assert_eq!(engine.project(), &initial);
+        assert_eq!(engine.redo_len(), 4);
+
         Ok(())
     }
 }
