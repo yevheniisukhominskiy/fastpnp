@@ -2,6 +2,10 @@
 //!
 //! This crate has no UI and no direct hardware I/O.
 
+pub mod job;
+
+pub use job::{JobDriver, JobRunConfig, JobRunError, JobStepOutcome};
+
 use fastpnp_units::{Deg, Location, Mm, Point2D};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -49,6 +53,15 @@ pub enum EngineError {
     /// Referenced fiducial ID does not exist.
     #[error("fiducial '{0}' not found")]
     FiducialNotFound(String),
+
+    /// Enabled placement has no matching feeder configured for its package/part.
+    #[error("missing feeder for placement '{designator}' (package '{package}')")]
+    MissingFeederForPlacement {
+        /// Placement designator missing a feeder.
+        designator: String,
+        /// Required package or part ID.
+        package: String,
+    },
 
     /// Undo requested when the undo stack is empty.
     #[error("nothing to undo")]
@@ -181,6 +194,10 @@ pub struct Fiducial {
     pub location: Location,
 }
 
+fn default_enabled() -> bool {
+    true
+}
+
 /// A single component placement on a board.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Placement {
@@ -190,6 +207,9 @@ pub struct Placement {
     pub package: String,
     /// Board-relative placement coordinates and rotation.
     pub location: Location,
+    /// Whether this placement is enabled during job execution.
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
 }
 
 /// Target PCB assembly definition.
@@ -292,6 +312,9 @@ pub struct Project {
     pub board: Board,
     /// Current job execution state.
     pub job_state: JobState,
+    /// Zero-based index of the next placement to execute during [`Engine::step_job`] / [`Engine::run_job`].
+    #[serde(default)]
+    pub current_job_index: usize,
 }
 
 /// Commands that mutate the project state (or navigate undo/redo history).
@@ -330,6 +353,8 @@ pub enum Command {
 
     /// Add a component placement to the board.
     AddPlacement(Placement),
+    /// Enable or disable a component placement on the board by designator.
+    SetPlacementEnabled { designator: String, enabled: bool },
     /// Remove a component placement from the board by designator.
     RemovePlacement { designator: String },
 
@@ -342,6 +367,8 @@ pub enum Command {
 
     /// Transition the current job execution state.
     SetJobState(JobState),
+    /// Update the active job cursor index (`0..=placements.len()`).
+    SetJobIndex(usize),
 
     /// Revert the most recent mutating command.
     Undo,
@@ -369,6 +396,7 @@ enum UndoAction {
     RestoreBoardOrigin(Location),
 
     RemovePlacementAt(usize),
+    RestorePlacementEnabled { index: usize, enabled: bool },
     InsertPlacement { index: usize, placement: Placement },
 
     RemoveFiducialAt(usize),
@@ -376,6 +404,7 @@ enum UndoAction {
     InsertFiducial { index: usize, fiducial: Fiducial },
 
     RestoreJobState(JobState),
+    RestoreJobIndex(usize),
 }
 
 impl UndoAction {
@@ -447,6 +476,11 @@ impl UndoAction {
                     project.board.placements.remove(index);
                 }
             }
+            Self::RestorePlacementEnabled { index, enabled } => {
+                if let Some(slot) = project.board.placements.get_mut(index) {
+                    slot.enabled = enabled;
+                }
+            }
             Self::InsertPlacement { index, placement } => {
                 let pos = index.min(project.board.placements.len());
                 project.board.placements.insert(pos, placement);
@@ -469,6 +503,9 @@ impl UndoAction {
 
             Self::RestoreJobState(state) => {
                 project.job_state = state;
+            }
+            Self::RestoreJobIndex(idx) => {
+                project.current_job_index = idx;
             }
         }
     }
@@ -778,6 +815,25 @@ impl Engine {
                 self.project.board.placements.push(p);
                 Ok(UndoAction::RemovePlacementAt(index))
             }
+            Command::SetPlacementEnabled {
+                designator,
+                enabled,
+            } => {
+                let (index, slot) = self
+                    .project
+                    .board
+                    .placements
+                    .iter_mut()
+                    .enumerate()
+                    .find(|(_, x)| x.designator == designator)
+                    .ok_or(EngineError::PlacementNotFound(designator))?;
+                let prev = slot.enabled;
+                slot.enabled = enabled;
+                Ok(UndoAction::RestorePlacementEnabled {
+                    index,
+                    enabled: prev,
+                })
+            }
             Command::RemovePlacement { designator } => {
                 let index = self
                     .project
@@ -834,6 +890,10 @@ impl Engine {
             Command::SetJobState(state) => {
                 let previous = std::mem::replace(&mut self.project.job_state, state);
                 Ok(UndoAction::RestoreJobState(previous))
+            }
+            Command::SetJobIndex(idx) => {
+                let previous = std::mem::replace(&mut self.project.current_job_index, idx);
+                Ok(UndoAction::RestoreJobIndex(previous))
             }
 
             Command::Undo | Command::Redo => Err(EngineError::NothingToUndo),
@@ -979,6 +1039,7 @@ mod tests {
             designator: "R1".to_string(),
             package: "R0603".to_string(),
             location: Location::default(),
+            enabled: true,
         }))?;
         assert_eq!(engine.project().board.placements.len(), 1);
 
@@ -1016,6 +1077,7 @@ mod tests {
                 designator: des.to_string(),
                 package: "R0603".to_string(),
                 location: Location::default(),
+                enabled: true,
             }))?;
         }
         let three_placements = engine.project().clone();
@@ -1050,6 +1112,7 @@ mod tests {
                 designator: "R1".to_string(),
                 package: "R0603".to_string(),
                 location: Location::default(),
+                enabled: true,
             }))
             .is_err());
         assert_eq!(engine.redo_len(), 1);
@@ -1123,6 +1186,7 @@ mod tests {
             designator: "U1".to_string(),
             package: "SOIC_8".to_string(),
             location: raw_loc,
+            enabled: true,
         }))?;
         engine.execute(Command::AddFiducial(Fiducial {
             id: "FID1".to_string(),
@@ -1229,6 +1293,107 @@ mod tests {
         // Undo ResetFeeder restores current_index = 2
         engine.undo()?;
         assert_eq!(engine.project().feeders[0].current_index, 2);
+        Ok(())
+    }
+
+    struct SimJobAdapter(fastpnp_hal::SimulatedController);
+
+    impl JobDriver for SimJobAdapter {
+        type Error = fastpnp_hal::HalError;
+
+        fn current_position(&self) -> Location {
+            fastpnp_hal::MotionController::position(&self.0)
+        }
+
+        fn move_to(&mut self, target: Location, speed_mm_s: f64) -> Result<(), Self::Error> {
+            fastpnp_hal::MotionController::move_to(&mut self.0, target, speed_mm_s)?;
+            // Advance simulated clock so move completes deterministically
+            let rem = self.0.remaining_duration();
+            self.0.tick(rem);
+            Ok(())
+        }
+
+        fn set_vacuum(&mut self, active: bool) -> Result<(), Self::Error> {
+            fastpnp_hal::Actuator::set_vacuum(&mut self.0, active)
+        }
+
+        fn dwell(&mut self, duration: std::time::Duration) -> Result<(), Self::Error> {
+            fastpnp_hal::Actuator::dwell(&mut self.0, duration)?;
+            self.0.tick(duration);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn job_state_machine_step_pause_resume_skip_disabled_and_preflight() -> Result<(), EngineError>
+    {
+        let mut engine = Engine::new("job-fsm");
+        let mut sim = SimJobAdapter(fastpnp_hal::SimulatedController::new());
+        fastpnp_hal::MotionController::home(&mut sim.0).map_err(|_| EngineError::NothingToUndo)?;
+
+        engine.execute(Command::AddPackage(sample_package("R0603")))?;
+        engine.execute(Command::AddPart(sample_part("R_10K", "R0603")))?;
+
+        // R1 (enabled), J1 (disabled, NO feeder!), R2 (enabled), R3 (enabled)
+        for (des, pkg, x, en) in [
+            ("R1", "R0603", 10.0, true),
+            ("J1_DNP", "CONN_NO_FEEDER", 20.0, false),
+            ("R2", "R0603", 30.0, true),
+            ("R3", "R0603", 40.0, true),
+        ] {
+            engine.execute(Command::AddPlacement(Placement {
+                designator: des.to_string(),
+                package: pkg.to_string(),
+                location: Location {
+                    x: Mm(x),
+                    y: Mm(15.0),
+                    z: Mm(0.0),
+                    rotation: Deg(0.0),
+                },
+                enabled: en,
+            }))?;
+        }
+
+        // 1. Preflight fails before any feeder is added for enabled R1
+        let cfg = JobRunConfig::default();
+        assert!(matches!(
+            engine.step_job(&mut sim, &cfg),
+            Err(JobRunError::Engine(
+                EngineError::MissingFeederForPlacement { .. }
+            ))
+        ));
+        assert!(matches!(engine.project().job_state, JobState::Error(_)));
+
+        // 2. Add feeder for R0603; disabled J1_DNP is skipped without needing a feeder!
+        engine.execute(Command::AddFeeder(sample_feeder("F1", "R_10K")))?;
+
+        let step1 = engine
+            .step_job(&mut sim, &cfg)
+            .map_err(|_| EngineError::NothingToUndo)?;
+        assert_eq!(
+            step1,
+            JobStepOutcome::Placed {
+                designator: "R1".to_string(),
+                next_index: 1,
+            }
+        );
+        assert_eq!(engine.project().job_state, JobState::Running);
+
+        // 3. Pause preserves current_job_index == 1
+        engine.pause_job()?;
+        assert_eq!(engine.project().job_state, JobState::Paused);
+        assert_eq!(engine.project().current_job_index, 1);
+
+        // 4. Resume via run_job skips J1_DNP (index 1) and places R2 + R3 (2 placements)
+        let placed_remaining = engine
+            .run_job(&mut sim, &cfg)
+            .map_err(|_| EngineError::NothingToUndo)?;
+        assert_eq!(placed_remaining, 2);
+        assert_eq!(engine.project().job_state, JobState::Completed);
+        assert_eq!(engine.project().current_job_index, 4);
+        assert_eq!(engine.project().feeders[0].current_index, 3);
+        assert!(!fastpnp_hal::Actuator::is_vacuum_active(&sim.0));
+
         Ok(())
     }
 }

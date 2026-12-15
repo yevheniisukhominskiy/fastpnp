@@ -224,6 +224,7 @@ pub fn import_kicad_pos(engine: &mut Engine, input: &str) -> Result<usize, Stora
             designator: rec.designator,
             package: rec.package,
             location: rec.location,
+            enabled: true,
         }))?;
     }
 

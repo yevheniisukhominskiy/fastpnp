@@ -22,6 +22,7 @@ fn main() {
             z: Mm(0.0),
             rotation: Deg(90.0),
         },
+        enabled: true,
     };
 
     if let Err(err) = app.engine.execute(Command::AddPlacement(placement)) {
