@@ -1,6 +1,6 @@
 //! Project persistence and file format adapters for FastPnP.
 
-use fastpnp_engine::{Command, Engine, Package, Part, Placement, Project};
+use fastpnp_engine::{Command, Engine, Package, Part, Placement, Project, CURRENT_SCHEMA_VERSION};
 use fastpnp_units::{Deg, Location, Mm};
 use std::path::Path;
 use thiserror::Error;
@@ -17,6 +17,14 @@ pub enum StorageError {
     /// Engine command rejected imported data.
     #[error("engine error: {0}")]
     Engine(#[from] fastpnp_engine::EngineError),
+    /// Project file uses a schema version newer than (or incompatible with) this binary.
+    #[error("unsupported project schema version {found} (supported: 1..={max_supported})")]
+    UnsupportedVersion {
+        /// Schema version found in the JSON document.
+        found: u32,
+        /// Highest schema version supported by this build.
+        max_supported: u32,
+    },
     /// Syntax or numeric error in a KiCad `.pos` / CSV file with 1-based line context.
     #[error("KiCad position parse error on line {line}: {message}")]
     PosParse {
@@ -68,18 +76,69 @@ impl PosUnit {
     }
 }
 
-/// Save a project to a JSON file with deterministic formatting.
+/// Return a canonically ordered copy of `project` so serialization is deterministic
+/// regardless of insertion order.
+pub fn canonicalize_project(project: &Project) -> Project {
+    let mut out = project.clone();
+    if out.schema_version == 0 {
+        out.schema_version = CURRENT_SCHEMA_VERSION;
+    }
+    out.packages.sort_by(|a, b| a.id.cmp(&b.id));
+    out.parts.sort_by(|a, b| a.id.cmp(&b.id));
+    out.feeders.sort_by(|a, b| a.id.cmp(&b.id));
+    out.board.fiducials.sort_by(|a, b| a.id.cmp(&b.id));
+    out.board
+        .placements
+        .sort_by(|a, b| a.designator.cmp(&b.designator));
+    out
+}
+
+/// Encode a [`Project`] into a deterministic, Git-friendly pretty JSON string (with trailing newline).
+pub fn encode_project_json(project: &Project) -> Result<String, StorageError> {
+    if project.schema_version > CURRENT_SCHEMA_VERSION {
+        return Err(StorageError::UnsupportedVersion {
+            found: project.schema_version,
+            max_supported: CURRENT_SCHEMA_VERSION,
+        });
+    }
+    let canonical = canonicalize_project(project);
+    let mut json = serde_json::to_string_pretty(&canonical)?;
+    json.push('\n');
+    Ok(json)
+}
+
+/// Decode and schema-check a [`Project`] from a JSON string.
+///
+/// Rejects incompatible future `schema_version` values with [`StorageError::UnsupportedVersion`]
+/// before attempting full struct deserialization.
+pub fn decode_project_json(data: &str) -> Result<Project, StorageError> {
+    let raw: serde_json::Value = serde_json::from_str(data)?;
+    if let Some(ver_val) = raw.get("schema_version") {
+        if let Some(ver_u64) = ver_val.as_u64() {
+            let found = u32::try_from(ver_u64).unwrap_or(u32::MAX);
+            if found == 0 || found > CURRENT_SCHEMA_VERSION {
+                return Err(StorageError::UnsupportedVersion {
+                    found,
+                    max_supported: CURRENT_SCHEMA_VERSION,
+                });
+            }
+        }
+    }
+    let project: Project = serde_json::from_value(raw)?;
+    Ok(project)
+}
+
+/// Save a project to a JSON file with deterministic sorting and formatting.
 pub fn save_project(path: &Path, project: &Project) -> Result<(), StorageError> {
-    let json = serde_json::to_string_pretty(project)?;
+    let json = encode_project_json(project)?;
     std::fs::write(path, json)?;
     Ok(())
 }
 
-/// Load a project from a JSON file.
+/// Load a project from a JSON file, verifying `schema_version` compatibility.
 pub fn load_project(path: &Path) -> Result<Project, StorageError> {
     let data = std::fs::read_to_string(path)?;
-    let project = serde_json::from_str(&data)?;
-    Ok(project)
+    decode_project_json(&data)
 }
 
 /// Parse a KiCad `.pos` (ASCII) or CSV placement export into normalized [`KicadPosRecord`]s.
@@ -301,10 +360,16 @@ C1        100nF     C_0402                 15.2500    -8.5000   180.0 bottom
         let mut temp_path = std::env::temp_dir();
         temp_path.push("fastpnp_test_kicad_roundtrip.json");
         save_project(&temp_path, engine.project())?;
+        let first_bytes = std::fs::read(&temp_path)?;
         let reloaded = load_project(&temp_path)?;
+
+        // No-op re-save of loaded project produces byte-for-byte identical output.
+        save_project(&temp_path, &reloaded)?;
+        let second_bytes = std::fs::read(&temp_path)?;
         let _ = std::fs::remove_file(&temp_path);
 
-        assert_eq!(&reloaded, engine.project());
+        assert_eq!(first_bytes, second_bytes);
+        assert_eq!(reloaded, canonicalize_project(engine.project()));
         Ok(())
     }
 
@@ -337,5 +402,125 @@ C1        100nF     C_0402                 15.2500    -8.5000   180.0 bottom
             err_short,
             Err(StorageError::PosParse { line: 1, .. })
         ));
+    }
+
+    #[test]
+    fn full_project_deterministic_order_and_schema_version_rejection() -> Result<(), StorageError> {
+        use fastpnp_engine::{Fiducial, HeadConfig, StripFeeder};
+        use fastpnp_units::Point2D;
+
+        let build_engine = |reverse_order: bool| -> Result<Engine, StorageError> {
+            let mut eng = Engine::new("full-schema-test");
+            eng.execute(Command::SetHeadConfig(HeadConfig {
+                nozzle_to_camera_offset: Point2D {
+                    x: Mm(25.0),
+                    y: Mm(-10.0),
+                },
+                safe_z: Mm(6.0),
+                pick_z_offset: Mm(0.0),
+                place_z_offset: Mm(0.0),
+            }))?;
+
+            let pkg_ids = if reverse_order {
+                ["SOIC_8", "R_0603"]
+            } else {
+                ["R_0603", "SOIC_8"]
+            };
+            for id in pkg_ids {
+                eng.execute(Command::AddPackage(Package {
+                    id: id.to_string(),
+                    width_mm: Mm(2.0),
+                    height_mm: Mm(1.2),
+                    thickness_mm: Mm(0.5),
+                    pick_vacuum_level: 0.7,
+                }))?;
+            }
+
+            let parts = if reverse_order {
+                [("P_U1", "MCU", "SOIC_8"), ("P_R1", "10k", "R_0603")]
+            } else {
+                [("P_R1", "10k", "R_0603"), ("P_U1", "MCU", "SOIC_8")]
+            };
+            for (pid, val, pkg) in parts {
+                eng.execute(Command::AddPart(Part {
+                    id: pid.to_string(),
+                    value: val.to_string(),
+                    package_id: pkg.to_string(),
+                    height_mm: Mm(0.5),
+                }))?;
+            }
+
+            let feeders = if reverse_order {
+                [("F2", "P_U1", 30.0), ("F1", "P_R1", 10.0)]
+            } else {
+                [("F1", "P_R1", 10.0), ("F2", "P_U1", 30.0)]
+            };
+            for (fid, pid, x) in feeders {
+                eng.execute(Command::AddFeeder(StripFeeder {
+                    id: fid.to_string(),
+                    part_id: pid.to_string(),
+                    start_pos: Location {
+                        x: Mm(x),
+                        y: Mm(40.0),
+                        z: Mm(-1.5),
+                        rotation: Deg(0.0),
+                    },
+                    pitch_mm: Mm(4.0),
+                    direction_deg: Deg(90.0),
+                    current_index: 0,
+                }))?;
+            }
+
+            for fid_id in if reverse_order {
+                ["FID2", "FID1"]
+            } else {
+                ["FID1", "FID2"]
+            } {
+                eng.execute(Command::AddFiducial(Fiducial {
+                    id: fid_id.to_string(),
+                    location: Location::default(),
+                }))?;
+            }
+
+            for des in if reverse_order {
+                ["U1", "R1"]
+            } else {
+                ["R1", "U1"]
+            } {
+                eng.execute(Command::AddPlacement(Placement {
+                    designator: des.to_string(),
+                    package: "R_0603".to_string(),
+                    location: Location::default(),
+                    enabled: true,
+                }))?;
+            }
+            Ok(eng)
+        };
+
+        let eng_a = build_engine(false)?;
+        let eng_b = build_engine(true)?;
+
+        // Different insertion orders serialize to byte-for-byte identical JSON
+        let json_a = encode_project_json(eng_a.project())?;
+        let json_b = encode_project_json(eng_b.project())?;
+        assert_eq!(json_a, json_b);
+
+        // Decode and re-encode gives zero diff
+        let loaded = decode_project_json(&json_a)?;
+        assert_eq!(loaded.schema_version, CURRENT_SCHEMA_VERSION);
+        let reencoded = encode_project_json(&loaded)?;
+        assert_eq!(json_a, reencoded);
+
+        // Future schema_version (e.g. 99) is rejected with UnsupportedVersion
+        let future_json = r#"{ "schema_version": 99, "future_field": [1, 2, 3] }"#;
+        assert!(matches!(
+            decode_project_json(future_json),
+            Err(StorageError::UnsupportedVersion {
+                found: 99,
+                max_supported: CURRENT_SCHEMA_VERSION,
+            })
+        ));
+
+        Ok(())
     }
 }
