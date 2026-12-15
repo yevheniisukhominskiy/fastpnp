@@ -2,7 +2,7 @@
 //!
 //! This crate has no UI and no direct hardware I/O.
 
-use fastpnp_units::{Deg, Location, Mm};
+use fastpnp_units::{Deg, Location, Mm, Point2D};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -56,6 +56,56 @@ pub enum EngineError {
     /// Redo requested when the redo stack is empty.
     #[error("nothing to redo")]
     NothingToRedo,
+}
+
+/// Physical head and nozzle geometry configuration.
+///
+/// The machine controller's `(X, Y)` coordinates represent the nozzle tip position.
+/// The downward-looking top camera is mounted at `nozzle_to_camera_offset` relative
+/// to the nozzle (`camera_world_xy = head_xy + nozzle_to_camera_offset`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct HeadConfig {
+    /// XY vector from the nozzle center to the top camera optical axis in millimeters.
+    pub nozzle_to_camera_offset: Point2D,
+    /// Safe Z clearance height for XY rapid travel.
+    pub safe_z: Mm,
+    /// Additional Z offset applied during feeder pick operations.
+    pub pick_z_offset: Mm,
+    /// Additional Z offset applied during board placement operations.
+    pub place_z_offset: Mm,
+}
+
+impl Default for HeadConfig {
+    fn default() -> Self {
+        Self {
+            nozzle_to_camera_offset: Point2D::default(),
+            safe_z: Mm(5.0),
+            pick_z_offset: Mm(0.0),
+            place_z_offset: Mm(0.0),
+        }
+    }
+}
+
+impl HeadConfig {
+    /// Convert a machine head [`Location`] recorded while the **top camera crosshair** was aligned
+    /// over a feature into the [`Location`] where the **nozzle** will land on that same feature.
+    pub fn camera_to_nozzle(&self, camera_aligned_head_pos: Location) -> Location {
+        Location {
+            x: Mm(camera_aligned_head_pos.x.0 + self.nozzle_to_camera_offset.x.0),
+            y: Mm(camera_aligned_head_pos.y.0 + self.nozzle_to_camera_offset.y.0),
+            ..camera_aligned_head_pos
+        }
+    }
+
+    /// Convert a physical table/nozzle target [`Location`] into the machine head [`Location`]
+    /// required to center the **top camera crosshair** directly over that target.
+    pub fn nozzle_to_camera(&self, nozzle_target_pos: Location) -> Location {
+        Location {
+            x: Mm(nozzle_target_pos.x.0 - self.nozzle_to_camera_offset.x.0),
+            y: Mm(nozzle_target_pos.y.0 - self.nozzle_to_camera_offset.y.0),
+            ..nozzle_target_pos
+        }
+    }
 }
 
 /// Physical component footprint / body geometry.
@@ -157,6 +207,9 @@ pub enum JobState {
 pub struct Project {
     /// Project name.
     pub name: String,
+    /// Head, nozzle, and camera offset configuration.
+    #[serde(default)]
+    pub head_config: HeadConfig,
     /// Package definitions library.
     pub packages: Vec<Package>,
     /// Part definitions library.
@@ -192,6 +245,9 @@ pub enum Command {
     UpdateFeeder(StripFeeder),
     /// Remove a strip feeder by `id`.
     RemoveFeeder { id: String },
+
+    /// Update the physical head, safe Z, and nozzle-to-camera offset configuration.
+    SetHeadConfig(HeadConfig),
 
     /// Update the board datum/origin in machine coordinates.
     SetBoardOrigin(Location),
@@ -230,6 +286,7 @@ enum UndoAction {
     RestoreFeeder { index: usize, feeder: StripFeeder },
     InsertFeeder { index: usize, feeder: StripFeeder },
 
+    RestoreHeadConfig(HeadConfig),
     RestoreBoardOrigin(Location),
 
     RemovePlacementAt(usize),
@@ -290,6 +347,9 @@ impl UndoAction {
                 project.feeders.insert(pos, feeder);
             }
 
+            Self::RestoreHeadConfig(cfg) => {
+                project.head_config = cfg;
+            }
             Self::RestoreBoardOrigin(origin) => {
                 project.board.origin = origin;
             }
@@ -569,6 +629,11 @@ impl Engine {
                     index,
                     feeder: removed,
                 })
+            }
+
+            Command::SetHeadConfig(cfg) => {
+                let previous = std::mem::replace(&mut self.project.head_config, cfg);
+                Ok(UndoAction::RestoreHeadConfig(previous))
             }
 
             Command::SetBoardOrigin(origin) => {
@@ -867,6 +932,43 @@ mod tests {
         assert_eq!(engine.project(), &initial);
         assert_eq!(engine.redo_len(), 4);
 
+        Ok(())
+    }
+
+    #[test]
+    fn head_config_camera_nozzle_conversion_and_undo() -> Result<(), EngineError> {
+        let mut engine = Engine::new("head-cfg-demo");
+        let cfg = HeadConfig {
+            nozzle_to_camera_offset: Point2D {
+                x: Mm(32.5),
+                y: Mm(-14.25),
+            },
+            safe_z: Mm(8.0),
+            pick_z_offset: Mm(-0.1),
+            place_z_offset: Mm(0.05),
+        };
+
+        engine.execute(Command::SetHeadConfig(cfg))?;
+        assert_eq!(engine.project().head_config, cfg);
+
+        let cam_head_pos = Location {
+            x: Mm(10.0),
+            y: Mm(50.0),
+            z: Mm(-1.5),
+            rotation: Deg(90.0),
+        };
+        let nozzle_pos = cfg.camera_to_nozzle(cam_head_pos);
+        assert_eq!(nozzle_pos.x, Mm(42.5));
+        assert_eq!(nozzle_pos.y, Mm(35.75));
+        assert_eq!(nozzle_pos.z, Mm(-1.5));
+        assert_eq!(nozzle_pos.rotation, Deg(90.0));
+
+        // Exact inverse round-trip
+        let back_to_cam = cfg.nozzle_to_camera(nozzle_pos);
+        assert_eq!(back_to_cam, cam_head_pos);
+
+        engine.undo()?;
+        assert_eq!(engine.project().head_config, HeadConfig::default());
         Ok(())
     }
 }
