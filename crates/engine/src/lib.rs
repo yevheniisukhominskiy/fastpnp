@@ -294,9 +294,19 @@ pub enum JobState {
     Error(String),
 }
 
+/// Current native JSON project schema version written by `fastpnp-storage`.
+pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+
+fn default_schema_version() -> u32 {
+    CURRENT_SCHEMA_VERSION
+}
+
 /// Root project state managed by the engine.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Project {
+    /// On-disk schema version (defaults to [`CURRENT_SCHEMA_VERSION`]).
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
     /// Project name.
     pub name: String,
     /// Head, nozzle, and camera offset configuration.
@@ -315,6 +325,22 @@ pub struct Project {
     /// Zero-based index of the next placement to execute during [`Engine::step_job`] / [`Engine::run_job`].
     #[serde(default)]
     pub current_job_index: usize,
+}
+
+impl Default for Project {
+    fn default() -> Self {
+        Self {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            name: String::new(),
+            head_config: HeadConfig::default(),
+            packages: Vec::new(),
+            parts: Vec::new(),
+            feeders: Vec::new(),
+            board: Board::default(),
+            job_state: JobState::default(),
+            current_job_index: 0,
+        }
+    }
 }
 
 /// Commands that mutate the project state (or navigate undo/redo history).
