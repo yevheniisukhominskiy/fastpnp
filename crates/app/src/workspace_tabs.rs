@@ -1,0 +1,876 @@
+//! Right-hand tabbed workspace matching OpenPnP tabs + 2D Digital Twin Table.
+
+use crate::canvas::{
+    board_to_machine, render_table_canvas, CanvasAction, CanvasRenderContext, TableViewport,
+};
+use crate::theme::{
+    stroke, ACCENT_CYAN, ACCENT_EMERALD, BG_PANEL, BORDER_SUBTLE, COPPER_GOLD, TEXT_MUTED,
+};
+use egui::{CornerRadius, RichText, Ui};
+use egui_extras::{Column, TableBuilder};
+use fastpnp_engine::{Command, Engine, JobState, Package, Part, StripFeeder};
+use fastpnp_hal::{list_serial_ports, Actuator, MotionController, SimulatedController};
+use fastpnp_units::{Deg, Location, Mm};
+
+/// Top-level workspace tabs modeled after OpenPnP's main tab bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceTab {
+    /// Job execution toolbar, Boards list / 2D Digital Twin split, and Placements table.
+    Job,
+    /// Full-screen interactive 2D Digital Twin Machine Table canvas.
+    Table2D,
+    /// Board origin & fiducials configuration.
+    Boards,
+    /// Parts library editor.
+    Parts,
+    /// Packages geometry editor.
+    Packages,
+    /// Strip feeders editor with "Capture Head Pos".
+    Feeders,
+    /// Vision & camera reticle status.
+    Vision,
+    /// Serial port / G-code & simulator machine setup.
+    MachineSetup,
+    /// Chronological event & command log.
+    Log,
+}
+
+impl WorkspaceTab {
+    /// Ordered list of all main workspace tabs.
+    pub const ALL: [Self; 9] = [
+        Self::Job,
+        Self::Table2D,
+        Self::Boards,
+        Self::Parts,
+        Self::Packages,
+        Self::Feeders,
+        Self::Vision,
+        Self::MachineSetup,
+        Self::Log,
+    ];
+
+    /// Display label for the tab strip.
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Job => "Job",
+            Self::Table2D => "2D Table",
+            Self::Boards => "Boards",
+            Self::Parts => "Parts",
+            Self::Packages => "Packages",
+            Self::Feeders => "Feeders",
+            Self::Vision => "Vision",
+            Self::MachineSetup => "Machine Setup",
+            Self::Log => "Message Log",
+        }
+    }
+}
+
+/// High-level actions triggered from workspace toolbars or tables.
+#[derive(Debug, Clone)]
+pub enum WorkspaceCommand {
+    /// Start or resume automated Pick & Place animation across placements.
+    StartAutoJob,
+    /// Execute a single placement step immediately.
+    StepSinglePlacement,
+    /// Pause/stop automated job execution.
+    PauseJob,
+    /// Reset job progress back to placement 0 and rewind feeder indices.
+    ResetJob,
+    /// Reload the bundled sample SMT project.
+    LoadDemoProject,
+    /// Smoothly move the head to a specific XY location at Safe Z.
+    FlyHeadTo { x_mm: f64, y_mm: f64, label: String },
+}
+
+/// Persistent UI form and filter state for the right-hand workspace tabs.
+pub struct WorkspaceTabsState {
+    /// Currently active top tab.
+    pub active_tab: WorkspaceTab,
+    /// Show the interactive 2D table canvas inside the top half of the `Job` tab.
+    pub show_2d_split_in_job: bool,
+    /// Search filter string for the Placements table.
+    pub placement_search: String,
+    /// Draft ID for adding a new Package.
+    pub new_pkg_id: String,
+    /// Draft width (mm) for adding a new Package.
+    pub new_pkg_w: f64,
+    /// Draft height (mm) for adding a new Package.
+    pub new_pkg_h: f64,
+    /// Draft ID for adding a new Part.
+    pub new_part_id: String,
+    /// Draft value for adding a new Part.
+    pub new_part_val: String,
+    /// Draft package reference for adding a new Part.
+    pub new_part_pkg: String,
+    /// Draft ID for adding a new StripFeeder.
+    pub new_feeder_id: String,
+    /// Draft part reference for adding a new StripFeeder.
+    pub new_feeder_part: String,
+    /// Draft pitch (mm) for adding a new StripFeeder.
+    pub new_feeder_pitch: f64,
+    /// Cached serial ports discovered on the system.
+    pub detected_ports: Vec<String>,
+}
+
+impl Default for WorkspaceTabsState {
+    fn default() -> Self {
+        Self {
+            active_tab: WorkspaceTab::Job,
+            show_2d_split_in_job: true,
+            placement_search: String::new(),
+            new_pkg_id: "C_0805".to_string(),
+            new_pkg_w: 2.0,
+            new_pkg_h: 1.25,
+            new_part_id: "C_0805::10uF".to_string(),
+            new_part_val: "10uF".to_string(),
+            new_part_pkg: "R_0603".to_string(),
+            new_feeder_id: "F5".to_string(),
+            new_feeder_part: "R_0603::10k".to_string(),
+            new_feeder_pitch: 4.0,
+            detected_ports: list_serial_ports().unwrap_or_default(),
+        }
+    }
+}
+
+/// Render the OpenPnP-style top tab strip and active workspace body.
+#[allow(clippy::too_many_arguments)]
+pub fn render_workspace_tabs(
+    ui: &mut Ui,
+    tabs: &mut WorkspaceTabsState,
+    viewport: &mut TableViewport,
+    engine: &mut Engine,
+    controller: &SimulatedController,
+    placed_count: usize,
+    auto_job_active: bool,
+    logs: &mut Vec<String>,
+) -> Option<WorkspaceCommand> {
+    let mut out_cmd = None;
+
+    // Top Tab Strip matching OpenPnP
+    ui.horizontal_wrapped(|ui| {
+        for tab in WorkspaceTab::ALL {
+            let active = tabs.active_tab == tab;
+            let text = if active {
+                RichText::new(tab.title()).strong().color(ACCENT_CYAN)
+            } else {
+                RichText::new(tab.title())
+            };
+            if ui.selectable_label(active, text).clicked() {
+                tabs.active_tab = tab;
+            }
+        }
+    });
+    ui.separator();
+
+    let canvas_ctx = CanvasRenderContext {
+        project: engine.project(),
+        head_pos: controller.position(),
+        target_pos: controller.target_position(),
+        is_moving: controller.is_moving(),
+        vacuum_active: controller.is_vacuum_active(),
+        placed_count,
+    };
+
+    match tabs.active_tab {
+        WorkspaceTab::Job => {
+            out_cmd = render_job_tab(
+                ui,
+                tabs,
+                viewport,
+                engine,
+                &canvas_ctx,
+                placed_count,
+                auto_job_active,
+            );
+        }
+        WorkspaceTab::Table2D => {
+            if let Some(CanvasAction::FlyHeadTo { x_mm, y_mm, label }) =
+                render_table_canvas(ui, viewport, &canvas_ctx)
+            {
+                out_cmd = Some(WorkspaceCommand::FlyHeadTo { x_mm, y_mm, label });
+            }
+        }
+        WorkspaceTab::Boards => render_boards_tab(ui, engine, controller, logs),
+        WorkspaceTab::Parts => render_parts_tab(ui, tabs, engine, logs),
+        WorkspaceTab::Packages => render_packages_tab(ui, tabs, engine, logs),
+        WorkspaceTab::Feeders => {
+            out_cmd = render_feeders_tab(ui, tabs, engine, controller, logs);
+        }
+        WorkspaceTab::Vision => render_vision_tab(ui),
+        WorkspaceTab::MachineSetup => render_machine_setup_tab(ui, tabs),
+        WorkspaceTab::Log => render_log_tab(ui, logs),
+    }
+
+    out_cmd
+}
+
+fn render_job_tab(
+    ui: &mut Ui,
+    tabs: &mut WorkspaceTabsState,
+    viewport: &mut TableViewport,
+    engine: &Engine,
+    canvas_ctx: &CanvasRenderContext<'_>,
+    placed_count: usize,
+    auto_job_active: bool,
+) -> Option<WorkspaceCommand> {
+    let mut cmd = None;
+
+    // Job Control Toolbar (matching OpenPnP's Play / Step / Stop / + / Eye buttons)
+    egui::Frame::NONE
+        .fill(BG_PANEL)
+        .stroke(stroke(1.0, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Job:").strong());
+                if !auto_job_active {
+                    let play_btn =
+                        egui::Button::new(RichText::new("▶ Start").strong().color(ACCENT_EMERALD));
+                    if ui
+                        .add(play_btn)
+                        .on_hover_text("Run animated Pick & Place job on table")
+                        .clicked()
+                    {
+                        cmd = Some(WorkspaceCommand::StartAutoJob);
+                    }
+                } else if ui
+                    .button(RichText::new("⏸ Pause").strong().color(COPPER_GOLD))
+                    .clicked()
+                {
+                    cmd = Some(WorkspaceCommand::PauseJob);
+                }
+
+                if ui
+                    .button("⏭ Step")
+                    .on_hover_text("Pick & Place the next single component")
+                    .clicked()
+                {
+                    cmd = Some(WorkspaceCommand::StepSinglePlacement);
+                }
+
+                if ui
+                    .button("⏹ Reset")
+                    .on_hover_text("Reset placed count and rewind feeders")
+                    .clicked()
+                {
+                    cmd = Some(WorkspaceCommand::ResetJob);
+                }
+
+                ui.separator();
+
+                if ui
+                    .button(RichText::new("+ Reload Demo Board").color(ACCENT_CYAN))
+                    .clicked()
+                {
+                    cmd = Some(WorkspaceCommand::LoadDemoProject);
+                }
+
+                ui.separator();
+                ui.toggle_value(&mut tabs.show_2d_split_in_job, "👁 2D Table Preview");
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let state_str = match &engine.project().job_state {
+                        JobState::Idle => "IDLE",
+                        JobState::Running => "RUNNING",
+                        JobState::Paused => "PAUSED",
+                        JobState::Completed => "COMPLETED",
+                        JobState::Error(_) => "ERROR",
+                    };
+                    ui.label(
+                        RichText::new(format!("State: {state_str}"))
+                            .monospace()
+                            .color(ACCENT_CYAN),
+                    );
+                });
+            });
+        });
+
+    let avail_h = ui.available_height();
+    let top_h = (avail_h * 0.48).max(170.0);
+
+    // Top Split: Either 2D Digital Twin Table OR Boards summary table (like OpenPnP)
+    ui.allocate_ui(egui::vec2(ui.available_width(), top_h), |ui| {
+        if tabs.show_2d_split_in_job {
+            if let Some(CanvasAction::FlyHeadTo { x_mm, y_mm, label }) =
+                render_table_canvas(ui, viewport, canvas_ctx)
+            {
+                cmd = Some(WorkspaceCommand::FlyHeadTo { x_mm, y_mm, label });
+            }
+        } else {
+            let b = &engine.project().board;
+            TableBuilder::new(ui)
+                .striped(true)
+                .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                .column(Column::initial(180.0))
+                .column(Column::initial(90.0))
+                .column(Column::initial(90.0))
+                .column(Column::initial(90.0))
+                .column(Column::remainder())
+                .header(22.0, |mut header| {
+                    header.col(|ui| {
+                        ui.strong("Board Name");
+                    });
+                    header.col(|ui| {
+                        ui.strong("Origin X");
+                    });
+                    header.col(|ui| {
+                        ui.strong("Origin Y");
+                    });
+                    header.col(|ui| {
+                        ui.strong("Rotation");
+                    });
+                    header.col(|ui| {
+                        ui.strong("Placements");
+                    });
+                })
+                .body(|mut body| {
+                    body.row(22.0, |mut row| {
+                        row.col(|ui| {
+                            ui.label(&b.name);
+                        });
+                        row.col(|ui| {
+                            ui.monospace(format!("{:.3}", b.origin.x.0));
+                        });
+                        row.col(|ui| {
+                            ui.monospace(format!("{:.3}", b.origin.y.0));
+                        });
+                        row.col(|ui| {
+                            ui.monospace(format!("{:.1}°", b.origin.rotation.0));
+                        });
+                        row.col(|ui| {
+                            ui.label(format!("{} parts", b.placements.len()));
+                        });
+                    });
+                });
+        }
+    });
+
+    ui.separator();
+
+    // Bottom Split: OpenPnP Placements Header + Search Filter + Striped Placements Table
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Placements").strong());
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut tabs.placement_search)
+                    .hint_text("Search Ref or Package...")
+                    .desired_width(210.0),
+            );
+            ui.label(RichText::new("Search:").color(TEXT_MUTED));
+        });
+    });
+
+    let query = tabs.placement_search.trim().to_ascii_lowercase();
+    let project = engine.project();
+    let filtered: Vec<(usize, &fastpnp_engine::Placement)> = project
+        .board
+        .placements
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| {
+            query.is_empty()
+                || p.designator.to_ascii_lowercase().contains(&query)
+                || p.package.to_ascii_lowercase().contains(&query)
+        })
+        .collect();
+
+    TableBuilder::new(ui)
+        .striped(true)
+        .resizable(true)
+        .vscroll(true)
+        .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+        .column(Column::initial(64.0))
+        .column(Column::initial(110.0))
+        .column(Column::initial(82.0))
+        .column(Column::initial(82.0))
+        .column(Column::initial(72.0))
+        .column(Column::initial(110.0))
+        .column(Column::initial(95.0))
+        .column(Column::remainder())
+        .header(22.0, |mut header| {
+            for col_name in [
+                "ID (Ref)", "Package", "Board X", "Board Y", "Rot (°)", "Feeder", "Status",
+                "Action",
+            ] {
+                header.col(|ui| {
+                    ui.strong(col_name);
+                });
+            }
+        })
+        .body(|mut body| {
+            for (orig_idx, placement) in filtered {
+                let feeder_id = project
+                    .feeders
+                    .iter()
+                    .find(|f| {
+                        f.part_id == placement.package
+                            || project
+                                .parts
+                                .iter()
+                                .any(|pt| pt.id == f.part_id && pt.package_id == placement.package)
+                    })
+                    .map(|f| f.id.as_str());
+                let is_placed = orig_idx < placed_count;
+                let is_selected =
+                    viewport.selected_designator.as_deref() == Some(placement.designator.as_str());
+
+                body.row(22.0, |mut row| {
+                    row.col(|ui| {
+                        let lbl = RichText::new(&placement.designator).monospace();
+                        if ui.selectable_label(is_selected, lbl).clicked() {
+                            viewport.selected_designator = Some(placement.designator.clone());
+                        }
+                    });
+                    row.col(|ui| {
+                        ui.label(&placement.package);
+                    });
+                    row.col(|ui| {
+                        ui.monospace(format!("{:.3}", placement.location.x.0));
+                    });
+                    row.col(|ui| {
+                        ui.monospace(format!("{:.3}", placement.location.y.0));
+                    });
+                    row.col(|ui| {
+                        ui.monospace(format!("{:.1}", placement.location.rotation.0));
+                    });
+                    row.col(|ui| match feeder_id {
+                        Some(fid) => {
+                            ui.label(RichText::new(fid).color(ACCENT_CYAN));
+                        }
+                        None => {
+                            ui.label(RichText::new("Unassigned").color(COPPER_GOLD));
+                        }
+                    });
+                    row.col(|ui| {
+                        if is_placed {
+                            ui.label(RichText::new("Placed").color(ACCENT_EMERALD));
+                        } else {
+                            ui.label(RichText::new("Pending").color(TEXT_MUTED));
+                        }
+                    });
+                    row.col(|ui| {
+                        if ui
+                            .small_button("Fly To")
+                            .on_hover_text("Move simulated head over this component")
+                            .clicked()
+                        {
+                            viewport.selected_designator = Some(placement.designator.clone());
+                            let m_loc = board_to_machine(project.board.origin, placement.location);
+                            cmd = Some(WorkspaceCommand::FlyHeadTo {
+                                x_mm: m_loc.x.0,
+                                y_mm: m_loc.y.0,
+                                label: placement.designator.clone(),
+                            });
+                        }
+                    });
+                });
+            }
+        });
+
+    cmd
+}
+
+fn render_boards_tab(
+    ui: &mut Ui,
+    engine: &mut Engine,
+    controller: &SimulatedController,
+    logs: &mut Vec<String>,
+) {
+    let mut origin = engine.project().board.origin;
+    let mut changed = false;
+
+    ui.heading("Board Origin & Alignment");
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label("Origin X (mm):");
+        changed |= ui
+            .add(egui::DragValue::new(&mut origin.x.0).speed(0.5))
+            .changed();
+        ui.label("Origin Y (mm):");
+        changed |= ui
+            .add(egui::DragValue::new(&mut origin.y.0).speed(0.5))
+            .changed();
+        ui.label("Rotation (°):");
+        changed |= ui
+            .add(egui::DragValue::new(&mut origin.rotation.0).speed(0.5))
+            .changed();
+
+        if ui
+            .button("Capture Current Head XY as Board Origin")
+            .clicked()
+        {
+            let pos = controller.position();
+            origin.x = pos.x;
+            origin.y = pos.y;
+            changed = true;
+        }
+    });
+
+    if changed {
+        if let Err(e) = engine.execute(Command::SetBoardOrigin(origin)) {
+            logs.push(format!("SetBoardOrigin error: {e}"));
+        } else {
+            logs.push(format!(
+                "Updated Board Origin to X:{:.2} Y:{:.2} Rot:{:.1}°",
+                origin.x.0, origin.y.0, origin.rotation.0
+            ));
+        }
+    }
+
+    ui.separator();
+    ui.label(
+        RichText::new(format!(
+            "Fiducials on board '{}': {}",
+            engine.project().board.name,
+            engine.project().board.fiducials.len()
+        ))
+        .strong(),
+    );
+    for fid in &engine.project().board.fiducials {
+        ui.monospace(format!(
+            "  • {}  ->  Board X: {:.2} mm, Y: {:.2} mm",
+            fid.id, fid.location.x.0, fid.location.y.0
+        ));
+    }
+}
+
+fn render_packages_tab(
+    ui: &mut Ui,
+    tabs: &mut WorkspaceTabsState,
+    engine: &mut Engine,
+    logs: &mut Vec<String>,
+) {
+    ui.horizontal(|ui| {
+        ui.label("ID:");
+        ui.add(egui::TextEdit::singleline(&mut tabs.new_pkg_id).desired_width(95.0));
+        ui.label("W (mm):");
+        ui.add(
+            egui::DragValue::new(&mut tabs.new_pkg_w)
+                .speed(0.1)
+                .range(0.1..=50.0),
+        );
+        ui.label("H (mm):");
+        ui.add(
+            egui::DragValue::new(&mut tabs.new_pkg_h)
+                .speed(0.1)
+                .range(0.1..=50.0),
+        );
+        if ui.button("+ Add Package").clicked() {
+            let pkg = Package {
+                id: tabs.new_pkg_id.trim().to_string(),
+                width_mm: Mm(tabs.new_pkg_w),
+                height_mm: Mm(tabs.new_pkg_h),
+                thickness_mm: Mm(0.55),
+                pick_vacuum_level: 0.65,
+            };
+            match engine.execute(Command::AddPackage(pkg)) {
+                Ok(()) => logs.push(format!("Added package '{}'", tabs.new_pkg_id)),
+                Err(e) => logs.push(format!("AddPackage error: {e}")),
+            }
+        }
+    });
+    ui.separator();
+
+    let packages = engine.project().packages.clone();
+    let mut remove_id = None;
+    TableBuilder::new(ui)
+        .striped(true)
+        .column(Column::initial(140.0))
+        .column(Column::initial(95.0))
+        .column(Column::initial(95.0))
+        .column(Column::initial(95.0))
+        .column(Column::remainder())
+        .header(22.0, |mut h| {
+            for title in ["Package ID", "Width (mm)", "Height (mm)", "Thickness", ""] {
+                h.col(|ui| {
+                    ui.strong(title);
+                });
+            }
+        })
+        .body(|mut body| {
+            for pkg in packages {
+                body.row(22.0, |mut row| {
+                    row.col(|ui| {
+                        ui.monospace(&pkg.id);
+                    });
+                    row.col(|ui| {
+                        ui.monospace(format!("{:.2}", pkg.width_mm.0));
+                    });
+                    row.col(|ui| {
+                        ui.monospace(format!("{:.2}", pkg.height_mm.0));
+                    });
+                    row.col(|ui| {
+                        ui.monospace(format!("{:.2}", pkg.thickness_mm.0));
+                    });
+                    row.col(|ui| {
+                        if ui.small_button("Delete").clicked() {
+                            remove_id = Some(pkg.id.clone());
+                        }
+                    });
+                });
+            }
+        });
+
+    if let Some(id) = remove_id {
+        if let Err(e) = engine.execute(Command::RemovePackage { id: id.clone() }) {
+            logs.push(format!("Cannot remove package '{id}': {e}"));
+        } else {
+            logs.push(format!("Removed package '{id}'"));
+        }
+    }
+}
+
+fn render_parts_tab(
+    ui: &mut Ui,
+    tabs: &mut WorkspaceTabsState,
+    engine: &mut Engine,
+    logs: &mut Vec<String>,
+) {
+    ui.horizontal(|ui| {
+        ui.label("Part ID:");
+        ui.add(egui::TextEdit::singleline(&mut tabs.new_part_id).desired_width(120.0));
+        ui.label("Value:");
+        ui.add(egui::TextEdit::singleline(&mut tabs.new_part_val).desired_width(80.0));
+        ui.label("Package:");
+        ui.add(egui::TextEdit::singleline(&mut tabs.new_part_pkg).desired_width(90.0));
+        if ui.button("+ Add Part").clicked() {
+            let part = Part {
+                id: tabs.new_part_id.trim().to_string(),
+                value: tabs.new_part_val.trim().to_string(),
+                package_id: tabs.new_part_pkg.trim().to_string(),
+                height_mm: Mm(0.55),
+            };
+            match engine.execute(Command::AddPart(part)) {
+                Ok(()) => logs.push(format!("Added part '{}'", tabs.new_part_id)),
+                Err(e) => logs.push(format!("AddPart error: {e}")),
+            }
+        }
+    });
+    ui.separator();
+
+    let parts = engine.project().parts.clone();
+    let mut remove_id = None;
+    TableBuilder::new(ui)
+        .striped(true)
+        .column(Column::initial(160.0))
+        .column(Column::initial(110.0))
+        .column(Column::initial(120.0))
+        .column(Column::remainder())
+        .header(22.0, |mut h| {
+            for title in ["Part ID", "Value", "Package ID", ""] {
+                h.col(|ui| {
+                    ui.strong(title);
+                });
+            }
+        })
+        .body(|mut body| {
+            for part in parts {
+                body.row(22.0, |mut row| {
+                    row.col(|ui| {
+                        ui.monospace(&part.id);
+                    });
+                    row.col(|ui| {
+                        ui.label(&part.value);
+                    });
+                    row.col(|ui| {
+                        ui.monospace(&part.package_id);
+                    });
+                    row.col(|ui| {
+                        if ui.small_button("Delete").clicked() {
+                            remove_id = Some(part.id.clone());
+                        }
+                    });
+                });
+            }
+        });
+
+    if let Some(id) = remove_id {
+        if let Err(e) = engine.execute(Command::RemovePart { id: id.clone() }) {
+            logs.push(format!("Cannot remove part '{id}': {e}"));
+        } else {
+            logs.push(format!("Removed part '{id}'"));
+        }
+    }
+}
+
+fn render_feeders_tab(
+    ui: &mut Ui,
+    tabs: &mut WorkspaceTabsState,
+    engine: &mut Engine,
+    controller: &SimulatedController,
+    logs: &mut Vec<String>,
+) -> Option<WorkspaceCommand> {
+    let mut out_cmd = None;
+    let head = controller.position();
+
+    ui.horizontal(|ui| {
+        ui.label("Feeder ID:");
+        ui.add(egui::TextEdit::singleline(&mut tabs.new_feeder_id).desired_width(60.0));
+        ui.label("Part ID:");
+        ui.add(egui::TextEdit::singleline(&mut tabs.new_feeder_part).desired_width(130.0));
+        ui.label("Pitch (mm):");
+        ui.add(
+            egui::DragValue::new(&mut tabs.new_feeder_pitch)
+                .speed(0.5)
+                .range(2.0..=24.0),
+        );
+        if ui
+            .button("+ Add Strip Feeder @ Head XY")
+            .on_hover_text("Create a strip feeder starting at the current head XY position")
+            .clicked()
+        {
+            let feeder = StripFeeder {
+                id: tabs.new_feeder_id.trim().to_string(),
+                part_id: tabs.new_feeder_part.trim().to_string(),
+                start_pos: Location {
+                    x: head.x,
+                    y: head.y,
+                    z: Mm(-1.5),
+                    rotation: Deg(0.0),
+                },
+                pitch_mm: Mm(tabs.new_feeder_pitch),
+                direction_deg: Deg(90.0),
+                current_index: 0,
+            };
+            match engine.execute(Command::AddFeeder(feeder)) {
+                Ok(()) => logs.push(format!(
+                    "Added feeder '{}' at X:{:.2} Y:{:.2}",
+                    tabs.new_feeder_id, head.x.0, head.y.0
+                )),
+                Err(e) => logs.push(format!("AddFeeder error: {e}")),
+            }
+        }
+    });
+    ui.separator();
+
+    let feeders = engine.project().feeders.clone();
+    let mut updated_feeder: Option<StripFeeder> = None;
+    let mut removed_feeder: Option<String> = None;
+
+    TableBuilder::new(ui)
+        .striped(true)
+        .column(Column::initial(70.0))
+        .column(Column::initial(150.0))
+        .column(Column::initial(85.0))
+        .column(Column::initial(85.0))
+        .column(Column::initial(70.0))
+        .column(Column::initial(70.0))
+        .column(Column::remainder())
+        .header(22.0, |mut h| {
+            for title in [
+                "ID", "Part ID", "Start X", "Start Y", "Pitch", "Pocket #", "Actions",
+            ] {
+                h.col(|ui| {
+                    ui.strong(title);
+                });
+            }
+        })
+        .body(|mut body| {
+            for feeder in feeders {
+                body.row(24.0, |mut row| {
+                    row.col(|ui| {
+                        ui.monospace(&feeder.id);
+                    });
+                    row.col(|ui| {
+                        ui.monospace(&feeder.part_id);
+                    });
+                    row.col(|ui| {
+                        ui.monospace(format!("{:.2}", feeder.start_pos.x.0));
+                    });
+                    row.col(|ui| {
+                        ui.monospace(format!("{:.2}", feeder.start_pos.y.0));
+                    });
+                    row.col(|ui| {
+                        ui.monospace(format!("{:.1} mm", feeder.pitch_mm.0));
+                    });
+                    row.col(|ui| {
+                        ui.monospace(format!("{}", feeder.current_index));
+                    });
+                    row.col(|ui| {
+                        if ui.small_button("Fly To").clicked() {
+                            let rad = feeder.direction_deg.0.to_radians();
+                            let d = (feeder.current_index as f64) * feeder.pitch_mm.0;
+                            out_cmd = Some(WorkspaceCommand::FlyHeadTo {
+                                x_mm: feeder.start_pos.x.0 + d * rad.cos(),
+                                y_mm: feeder.start_pos.y.0 + d * rad.sin(),
+                                label: format!("Feeder {}", feeder.id),
+                            });
+                        }
+                        if ui.small_button("Capture XY").clicked() {
+                            let mut f = feeder.clone();
+                            f.start_pos.x = head.x;
+                            f.start_pos.y = head.y;
+                            updated_feeder = Some(f);
+                        }
+                        if ui.small_button("+1").clicked() {
+                            let mut f = feeder.clone();
+                            f.current_index += 1;
+                            updated_feeder = Some(f);
+                        }
+                        if ui.small_button("Delete").clicked() {
+                            removed_feeder = Some(feeder.id.clone());
+                        }
+                    });
+                });
+            }
+        });
+
+    if let Some(f) = updated_feeder {
+        let id = f.id.clone();
+        if let Err(e) = engine.execute(Command::UpdateFeeder(f)) {
+            logs.push(format!("UpdateFeeder '{id}' error: {e}"));
+        }
+    }
+    if let Some(id) = removed_feeder {
+        if let Err(e) = engine.execute(Command::RemoveFeeder { id: id.clone() }) {
+            logs.push(format!("RemoveFeeder '{id}' error: {e}"));
+        }
+    }
+
+    out_cmd
+}
+
+fn render_vision_tab(ui: &mut Ui) {
+    ui.heading("Optical Vision Pipeline (MVP Preview)");
+    ui.add_space(6.0);
+    ui.label("• Top Camera tracks board fiducials, placements, and strip feeder pockets live as the head moves.");
+    ui.label("• Bottom Camera displays nozzle-held SMD component body silhouette whenever Vacuum is active.");
+    ui.label("• Toggle ring-light illumination directly via the sun icon in the top-right corner of each camera viewport.");
+}
+
+fn render_machine_setup_tab(ui: &mut Ui, tabs: &mut WorkspaceTabsState) {
+    ui.heading("Hardware Driver & Serial Ports");
+    ui.add_space(6.0);
+    ui.label(
+        "Active Driver: Built-in Smooth Interpolated Simulator (fastpnp-hal::SimulatedController)",
+    );
+    ui.label("G-code Serial Driver: Available via fastpnp-hal::GcodeController (Smoothieware / Marlin / Klipper)");
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        if ui.button("Rescan Serial Ports").clicked() {
+            tabs.detected_ports = list_serial_ports().unwrap_or_default();
+        }
+        ui.label(format!("Detected ports: {}", tabs.detected_ports.len()));
+    });
+    for p in &tabs.detected_ports {
+        ui.monospace(format!("  • {p}"));
+    }
+}
+
+fn render_log_tab(ui: &mut Ui, logs: &mut Vec<String>) {
+    ui.horizontal(|ui| {
+        ui.strong(format!("Events ({})", logs.len()));
+        if ui.button("Clear Log").clicked() {
+            logs.clear();
+        }
+    });
+    ui.separator();
+    egui::ScrollArea::vertical()
+        .stick_to_bottom(true)
+        .show(ui, |ui| {
+            for line in logs.iter() {
+                ui.monospace(line);
+            }
+        });
+}

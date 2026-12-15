@@ -7,6 +7,7 @@ Start with [VISION.md](VISION.md) and [AGENTS.md](AGENTS.md).
 ```sh
 cargo build --workspace
 cargo test --workspace
+cargo run -p fastpnp-desktop
 cargo run -p fastpnp-cli
 ```
 
@@ -18,7 +19,8 @@ cargo run -p fastpnp-cli
 | `crates/engine` | Project model, validation, commands, undo/redo (no UI, no I/O) |
 | `crates/hal` | Hardware traits (`MotionController`, cameras, actuators) + simulator |
 | `crates/storage` | Deterministic JSON project save/load and importers |
-| `crates/app` | Top-level application composition |
+| `crates/app` | Top-level application composition and `egui` UI |
+| `apps/fastpnp-desktop` | Graphical desktop launcher (`eframe` / `egui`) |
 | `apps/fastpnp-cli` | CLI launcher and headless runner |
 
 ## How to Pick a Task
