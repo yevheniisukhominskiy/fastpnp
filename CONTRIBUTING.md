@@ -18,6 +18,7 @@ cargo run -p fastpnp-cli
 | `crates/units` | Physical units (`Mm`, `Deg`, `Location`, `Point2D`) |
 | `crates/engine` | Project model, validation, commands, undo/redo (no UI, no I/O) |
 | `crates/hal` | Hardware traits (`MotionController`, cameras, actuators) + simulator |
+| `crates/vision` | Pure-Rust fiducial & bottom-camera part alignment pipeline |
 | `crates/storage` | Deterministic JSON project save/load and importers |
 | `crates/app` | Top-level application composition and `egui` UI |
 | `apps/fastpnp-desktop` | Graphical desktop launcher (`eframe` / `egui`) |

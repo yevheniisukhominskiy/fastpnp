@@ -18,6 +18,7 @@ Fast, deterministic, cross-platform Pick-and-Place (SMT) controller written in R
 | `crates/units` | Physical units (`Mm`, `Deg`, `Location`, `Point2D`) |
 | `crates/engine` | Project model, validation, commands, undo/redo (no UI, no I/O) |
 | `crates/hal` | Hardware traits (`MotionController`, cameras, actuators) + simulator |
+| `crates/vision` | Pure-Rust fiducial & bottom-camera part alignment pipeline |
 | `crates/storage` | Deterministic JSON project save/load and importers |
 | `crates/mcp` | MCP adapter exposing engine/HAL tools for AI agents |
 | `crates/app` | Top-level application composition and `egui` UI |
