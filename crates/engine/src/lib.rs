@@ -153,6 +153,25 @@ pub struct StripFeeder {
     pub current_index: usize,
 }
 
+impl StripFeeder {
+    /// Compute the exact machine pick [`Location`] for an arbitrary pocket `index`.
+    pub fn pocket_location(&self, index: usize) -> Location {
+        let rad = self.direction_deg.0.to_radians();
+        let dist = (index as f64) * self.pitch_mm.0;
+        Location {
+            x: Mm(self.start_pos.x.0 + dist * rad.cos()),
+            y: Mm(self.start_pos.y.0 + dist * rad.sin()),
+            z: self.start_pos.z,
+            rotation: self.start_pos.rotation,
+        }
+    }
+
+    /// Compute the machine pick [`Location`] for the current pocket (`self.current_index`).
+    pub fn pick_location(&self) -> Location {
+        self.pocket_location(self.current_index)
+    }
+}
+
 /// Optical alignment marker on a PCB.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Fiducial {
@@ -298,6 +317,10 @@ pub enum Command {
     UpdateFeeder(StripFeeder),
     /// Remove a strip feeder by `id`.
     RemoveFeeder { id: String },
+    /// Advance a strip feeder's `current_index` by one pocket.
+    AdvanceFeeder { id: String },
+    /// Reset a strip feeder's `current_index` back to `0`.
+    ResetFeeder { id: String },
 
     /// Update the physical head, safe Z, and nozzle-to-camera offset configuration.
     SetHeadConfig(HeadConfig),
@@ -339,6 +362,7 @@ enum UndoAction {
 
     RemoveFeederAt(usize),
     RestoreFeeder { index: usize, feeder: StripFeeder },
+    RestoreFeederIndex { index: usize, current_index: usize },
     InsertFeeder { index: usize, feeder: StripFeeder },
 
     RestoreHeadConfig(HeadConfig),
@@ -396,6 +420,14 @@ impl UndoAction {
             Self::RestoreFeeder { index, feeder } => {
                 if let Some(slot) = project.feeders.get_mut(index) {
                     *slot = feeder;
+                }
+            }
+            Self::RestoreFeederIndex {
+                index,
+                current_index,
+            } => {
+                if let Some(slot) = project.feeders.get_mut(index) {
+                    slot.current_index = current_index;
                 }
             }
             Self::InsertFeeder { index, feeder } => {
@@ -689,6 +721,36 @@ impl Engine {
                 Ok(UndoAction::InsertFeeder {
                     index,
                     feeder: removed,
+                })
+            }
+            Command::AdvanceFeeder { id } => {
+                let (index, slot) = self
+                    .project
+                    .feeders
+                    .iter_mut()
+                    .enumerate()
+                    .find(|(_, x)| x.id == id)
+                    .ok_or(EngineError::FeederNotFound(id))?;
+                let prev = slot.current_index;
+                slot.current_index = slot.current_index.saturating_add(1);
+                Ok(UndoAction::RestoreFeederIndex {
+                    index,
+                    current_index: prev,
+                })
+            }
+            Command::ResetFeeder { id } => {
+                let (index, slot) = self
+                    .project
+                    .feeders
+                    .iter_mut()
+                    .enumerate()
+                    .find(|(_, x)| x.id == id)
+                    .ok_or(EngineError::FeederNotFound(id))?;
+                let prev = slot.current_index;
+                slot.current_index = 0;
+                Ok(UndoAction::RestoreFeederIndex {
+                    index,
+                    current_index: prev,
                 })
             }
 
@@ -1109,6 +1171,64 @@ mod tests {
         assert!((fid_m.x.0 - 100.0).abs() < 1e-9);
         assert!((fid_m.y.0 - 198.0).abs() < 1e-9);
 
+        Ok(())
+    }
+
+    #[test]
+    fn strip_feeder_pick_location_orientations_and_advance_reset() -> Result<(), EngineError> {
+        let mut engine = Engine::new("feeder-math");
+        engine.execute(Command::AddPackage(sample_package("R0603")))?;
+        engine.execute(Command::AddPart(sample_part("R_10K", "R0603")))?;
+
+        // Verify 0, 90, 180, and 270 degree tape orientations at index = 3, pitch = 4.0 mm (+12 mm)
+        let cases = [
+            (0.0, 22.0, 50.0),
+            (90.0, 10.0, 62.0),
+            (180.0, -2.0, 50.0),
+            (270.0, 10.0, 38.0),
+        ];
+
+        for (dir_deg, exp_x, exp_y) in cases {
+            let feeder = StripFeeder {
+                id: "F_TEST".to_string(),
+                part_id: "R_10K".to_string(),
+                start_pos: Location {
+                    x: Mm(10.0),
+                    y: Mm(50.0),
+                    z: Mm(-2.0),
+                    rotation: Deg(15.0),
+                },
+                pitch_mm: Mm(4.0),
+                direction_deg: Deg(dir_deg),
+                current_index: 3,
+            };
+            let pick = feeder.pick_location();
+            assert!((pick.x.0 - exp_x).abs() < 1e-9);
+            assert!((pick.y.0 - exp_y).abs() < 1e-9);
+            assert_eq!(pick.z, Mm(-2.0));
+            assert_eq!(pick.rotation, Deg(15.0));
+        }
+
+        // Verify AdvanceFeeder, ResetFeeder, and Undo/Redo
+        engine.execute(Command::AddFeeder(sample_feeder("F1", "R_10K")))?;
+        assert_eq!(engine.project().feeders[0].current_index, 0);
+
+        engine.execute(Command::AdvanceFeeder {
+            id: "F1".to_string(),
+        })?;
+        engine.execute(Command::AdvanceFeeder {
+            id: "F1".to_string(),
+        })?;
+        assert_eq!(engine.project().feeders[0].current_index, 2);
+
+        engine.execute(Command::ResetFeeder {
+            id: "F1".to_string(),
+        })?;
+        assert_eq!(engine.project().feeders[0].current_index, 0);
+
+        // Undo ResetFeeder restores current_index = 2
+        engine.undo()?;
+        assert_eq!(engine.project().feeders[0].current_index, 2);
         Ok(())
     }
 }
