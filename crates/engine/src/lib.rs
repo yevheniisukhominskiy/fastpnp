@@ -186,6 +186,59 @@ pub struct Board {
     pub fiducials: Vec<Fiducial>,
 }
 
+impl Board {
+    /// Transform a board-relative [`Location`] into machine coordinates using `self.origin`
+    /// without mutating stored `.pos` placement coordinates.
+    pub fn to_machine_location(&self, board_local: Location) -> Location {
+        let rad = self.origin.rotation.0.to_radians();
+        let cos_a = rad.cos();
+        let sin_a = rad.sin();
+        let lx = board_local.x.0;
+        let ly = board_local.y.0;
+        Location {
+            x: Mm(self.origin.x.0 + lx * cos_a - ly * sin_a),
+            y: Mm(self.origin.y.0 + lx * sin_a + ly * cos_a),
+            z: Mm(self.origin.z.0 + board_local.z.0),
+            rotation: Deg((self.origin.rotation.0 + board_local.rotation.0).rem_euclid(360.0)),
+        }
+    }
+
+    /// Transform a machine-space [`Location`] back into board-relative coordinates.
+    pub fn to_board_location(&self, machine_loc: Location) -> Location {
+        let rad = self.origin.rotation.0.to_radians();
+        let cos_a = rad.cos();
+        let sin_a = rad.sin();
+        let dx = machine_loc.x.0 - self.origin.x.0;
+        let dy = machine_loc.y.0 - self.origin.y.0;
+        Location {
+            x: Mm(dx * cos_a + dy * sin_a),
+            y: Mm(-dx * sin_a + dy * cos_a),
+            z: Mm(machine_loc.z.0 - self.origin.z.0),
+            rotation: Deg((machine_loc.rotation.0 - self.origin.rotation.0).rem_euclid(360.0)),
+        }
+    }
+
+    /// Compute the machine-space [`Location`] of a placement by `designator`.
+    pub fn placement_machine_location(&self, designator: &str) -> Result<Location, EngineError> {
+        let placement = self
+            .placements
+            .iter()
+            .find(|p| p.designator == designator)
+            .ok_or_else(|| EngineError::PlacementNotFound(designator.to_string()))?;
+        Ok(self.to_machine_location(placement.location))
+    }
+
+    /// Compute the machine-space [`Location`] of a fiducial marker by `id`.
+    pub fn fiducial_machine_location(&self, id: &str) -> Result<Location, EngineError> {
+        let fid = self
+            .fiducials
+            .iter()
+            .find(|f| f.id == id)
+            .ok_or_else(|| EngineError::FiducialNotFound(id.to_string()))?;
+        Ok(self.to_machine_location(fid.location))
+    }
+}
+
 /// Execution state of the active Pick & Place job.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum JobState {
@@ -259,6 +312,8 @@ pub enum Command {
 
     /// Add a fiducial marker to the board.
     AddFiducial(Fiducial),
+    /// Replace an existing fiducial marker on the board by `id`.
+    UpdateFiducial(Fiducial),
     /// Remove a fiducial marker from the board by `id`.
     RemoveFiducial { id: String },
 
@@ -293,6 +348,7 @@ enum UndoAction {
     InsertPlacement { index: usize, placement: Placement },
 
     RemoveFiducialAt(usize),
+    RestoreFiducial { index: usize, fiducial: Fiducial },
     InsertFiducial { index: usize, fiducial: Fiducial },
 
     RestoreJobState(JobState),
@@ -367,6 +423,11 @@ impl UndoAction {
             Self::RemoveFiducialAt(index) => {
                 if index < project.board.fiducials.len() {
                     project.board.fiducials.remove(index);
+                }
+            }
+            Self::RestoreFiducial { index, fiducial } => {
+                if let Some(slot) = project.board.fiducials.get_mut(index) {
+                    *slot = fiducial;
                 }
             }
             Self::InsertFiducial { index, fiducial } => {
@@ -678,6 +739,21 @@ impl Engine {
                 self.project.board.fiducials.push(fid);
                 Ok(UndoAction::RemoveFiducialAt(index))
             }
+            Command::UpdateFiducial(fid) => {
+                let (index, slot) = self
+                    .project
+                    .board
+                    .fiducials
+                    .iter_mut()
+                    .enumerate()
+                    .find(|(_, x)| x.id == fid.id)
+                    .ok_or_else(|| EngineError::FiducialNotFound(fid.id.clone()))?;
+                let previous = std::mem::replace(slot, fid);
+                Ok(UndoAction::RestoreFiducial {
+                    index,
+                    fiducial: previous,
+                })
+            }
             Command::RemoveFiducial { id } => {
                 let index = self
                     .project
@@ -969,6 +1045,70 @@ mod tests {
 
         engine.undo()?;
         assert_eq!(engine.project().head_config, HeadConfig::default());
+        Ok(())
+    }
+
+    #[test]
+    fn board_origin_rotations_0_90_180_270_preserve_raw_placements() -> Result<(), EngineError> {
+        let mut engine = Engine::new("board-rot-test");
+        let raw_loc = Location {
+            x: Mm(10.0),
+            y: Mm(5.0),
+            z: Mm(0.0),
+            rotation: Deg(30.0),
+        };
+        engine.execute(Command::AddPlacement(Placement {
+            designator: "U1".to_string(),
+            package: "SOIC_8".to_string(),
+            location: raw_loc,
+        }))?;
+        engine.execute(Command::AddFiducial(Fiducial {
+            id: "FID1".to_string(),
+            location: Location {
+                x: Mm(2.0),
+                y: Mm(0.0),
+                z: Mm(0.0),
+                rotation: Deg(0.0),
+            },
+        }))?;
+
+        // Test 0, 90, 180, and 270 degree board rotations around origin (100, 200)
+        let cases = [
+            (0.0, 110.0, 205.0, 30.0),
+            (90.0, 95.0, 210.0, 120.0),
+            (180.0, 90.0, 195.0, 210.0),
+            (270.0, 105.0, 190.0, 300.0),
+        ];
+
+        for (board_rot, exp_x, exp_y, exp_rot) in cases {
+            engine.execute(Command::SetBoardOrigin(Location {
+                x: Mm(100.0),
+                y: Mm(200.0),
+                z: Mm(-1.2),
+                rotation: Deg(board_rot),
+            }))?;
+
+            let m_loc = engine.project().board.placement_machine_location("U1")?;
+            assert!((m_loc.x.0 - exp_x).abs() < 1e-9);
+            assert!((m_loc.y.0 - exp_y).abs() < 1e-9);
+            assert!((m_loc.z.0 - (-1.2)).abs() < 1e-9);
+            assert!((m_loc.rotation.0 - exp_rot).abs() < 1e-9);
+
+            // Inverse round-trip back to board coordinates
+            let back = engine.project().board.to_board_location(m_loc);
+            assert!((back.x.0 - raw_loc.x.0).abs() < 1e-9);
+            assert!((back.y.0 - raw_loc.y.0).abs() < 1e-9);
+            assert!((back.rotation.0 - raw_loc.rotation.0).abs() < 1e-9);
+
+            // Raw .pos placement stored on board is completely untouched
+            assert_eq!(engine.project().board.placements[0].location, raw_loc);
+        }
+
+        // Also verify fiducial transform at 270 deg: (2, 0) -> (100 + 0, 200 - 2) = (100, 198)
+        let fid_m = engine.project().board.fiducial_machine_location("FID1")?;
+        assert!((fid_m.x.0 - 100.0).abs() < 1e-9);
+        assert!((fid_m.y.0 - 198.0).abs() < 1e-9);
+
         Ok(())
     }
 }
