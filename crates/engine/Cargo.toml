@@ -11,3 +11,6 @@ workspace = true
 fastpnp-units.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+fastpnp-hal.workspace = true
