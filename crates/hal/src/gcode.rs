@@ -2,7 +2,7 @@
 //!
 //! Compatible with Smoothieware, Marlin, and Klipper controllers.
 
-use crate::{Actuator, HalError, MotionController};
+use crate::{Actuator, ActuatorTimingConfig, HalError, MotionController};
 use fastpnp_units::{Deg, Location, Mm};
 use std::io::{BufRead, BufReader, Write};
 use std::time::Duration;
@@ -20,6 +20,8 @@ pub struct GcodeConfig {
     pub vacuum_on_cmd: String,
     /// G-code / M-code command sent to disable vacuum suction.
     pub vacuum_off_cmd: String,
+    /// Pick and place vacuum dwell timings.
+    pub actuator_timing: ActuatorTimingConfig,
 }
 
 impl Default for GcodeConfig {
@@ -30,6 +32,7 @@ impl Default for GcodeConfig {
             rotation_axis: 'C',
             vacuum_on_cmd: "M106 S255".to_string(),
             vacuum_off_cmd: "M107".to_string(),
+            actuator_timing: ActuatorTimingConfig::default(),
         }
     }
 }
@@ -282,6 +285,14 @@ impl<T: GcodeTransport> Actuator for GcodeController<T> {
         let _ = self.send_command(&cmd)?;
         Ok(())
     }
+
+    fn timing_config(&self) -> ActuatorTimingConfig {
+        self.config.actuator_timing
+    }
+
+    fn set_timing_config(&mut self, cfg: ActuatorTimingConfig) {
+        self.config.actuator_timing = cfg;
+    }
 }
 
 #[cfg(test)]
@@ -402,5 +413,31 @@ mod tests {
         let empty_mock = MockTransport::with_responses(&[]);
         let mut disconnected = GcodeController::new(empty_mock, GcodeConfig::default());
         assert!(matches!(disconnected.home(), Err(HalError::Comm(_))));
+    }
+
+    #[test]
+    fn custom_mcodes_and_pick_place_with_dwell_emit_expected_gcode() -> Result<(), HalError> {
+        let mock = MockTransport::with_responses(&["ok", "ok", "ok", "ok"]);
+        let cfg = GcodeConfig {
+            vacuum_on_cmd: "M42 P10 S1".to_string(),
+            vacuum_off_cmd: "M42 P10 S0".to_string(),
+            actuator_timing: ActuatorTimingConfig {
+                pick_dwell_ms: 90,
+                place_dwell_ms: 45,
+            },
+            ..GcodeConfig::default()
+        };
+        let mut ctrl = GcodeController::new(mock, cfg);
+
+        ctrl.pick_with_dwell()?;
+        assert!(ctrl.is_active());
+        ctrl.place_with_dwell()?;
+        assert!(!ctrl.is_active());
+
+        assert_eq!(
+            ctrl.transport.sent,
+            vec!["M42 P10 S1", "G4 P90", "M42 P10 S0", "G4 P45"]
+        );
+        Ok(())
     }
 }

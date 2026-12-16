@@ -44,6 +44,36 @@ pub trait MotionController {
     fn position(&self) -> Location;
 }
 
+/// Pick and place dwell timing configuration for a vacuum [`Actuator`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActuatorTimingConfig {
+    /// Dwell duration in milliseconds after activating suction to pick a part.
+    pub pick_dwell_ms: u64,
+    /// Dwell duration in milliseconds after releasing suction to place a part.
+    pub place_dwell_ms: u64,
+}
+
+impl Default for ActuatorTimingConfig {
+    fn default() -> Self {
+        Self {
+            pick_dwell_ms: 80,
+            place_dwell_ms: 60,
+        }
+    }
+}
+
+impl ActuatorTimingConfig {
+    /// Return the configured pick stabilization [`Duration`].
+    pub fn pick_dwell(&self) -> Duration {
+        Duration::from_millis(self.pick_dwell_ms)
+    }
+
+    /// Return the configured place release [`Duration`].
+    pub fn place_dwell(&self) -> Duration {
+        Duration::from_millis(self.place_dwell_ms)
+    }
+}
+
 /// Vacuum valve / nozzle actuator and dwell controller.
 pub trait Actuator {
     /// Enable or disable nozzle vacuum suction.
@@ -52,6 +82,42 @@ pub trait Actuator {
     fn is_vacuum_active(&self) -> bool;
     /// Hold / dwell for `duration` (e.g. pick or place vacuum stabilization).
     fn dwell(&mut self, duration: Duration) -> Result<(), HalError>;
+
+    /// Alias for [`Actuator::set_vacuum`] matching generic actuator semantics.
+    fn set_active(&mut self, active: bool) -> Result<(), HalError> {
+        self.set_vacuum(active)
+    }
+
+    /// Alias for [`Actuator::is_vacuum_active`] matching generic actuator semantics.
+    fn is_active(&self) -> bool {
+        self.is_vacuum_active()
+    }
+
+    /// Read configured pick and place dwell timings.
+    fn timing_config(&self) -> ActuatorTimingConfig;
+
+    /// Update configured pick and place dwell timings.
+    fn set_timing_config(&mut self, cfg: ActuatorTimingConfig);
+
+    /// Enable vacuum suction and dwell for the configured `pick_dwell_ms`.
+    fn pick_with_dwell(&mut self) -> Result<(), HalError> {
+        self.set_active(true)?;
+        let d = self.timing_config().pick_dwell();
+        if !d.is_zero() {
+            self.dwell(d)?;
+        }
+        Ok(())
+    }
+
+    /// Disable vacuum suction and dwell for the configured `place_dwell_ms`.
+    fn place_with_dwell(&mut self) -> Result<(), HalError> {
+        self.set_active(false)?;
+        let d = self.timing_config().place_dwell();
+        if !d.is_zero() {
+            self.dwell(d)?;
+        }
+        Ok(())
+    }
 }
 
 /// Active linear interpolation segment inside [`SimulatedController`].
@@ -93,6 +159,7 @@ pub struct SimulatedController {
     active_motion: Option<MotionSegment>,
     dwell_remaining_s: f64,
     vacuum_active: bool,
+    actuator_timing: ActuatorTimingConfig,
     top_light: (bool, u8),
     bottom_light: (bool, u8),
     last_wall_instant: Option<Instant>,
@@ -259,6 +326,14 @@ impl Actuator for SimulatedController {
         self.last_wall_instant = Some(Instant::now());
         Ok(())
     }
+
+    fn timing_config(&self) -> ActuatorTimingConfig {
+        self.actuator_timing
+    }
+
+    fn set_timing_config(&mut self, cfg: ActuatorTimingConfig) {
+        self.actuator_timing = cfg;
+    }
 }
 
 impl Light for SimulatedController {
@@ -395,6 +470,23 @@ mod tests {
 
         sim.set_vacuum(false)?;
         assert!(!sim.is_vacuum_active());
+
+        // Pick & Place with configured dwell timings via set_active / is_active helpers
+        sim.set_timing_config(ActuatorTimingConfig {
+            pick_dwell_ms: 120,
+            place_dwell_ms: 75,
+        });
+        sim.pick_with_dwell()?;
+        assert!(sim.is_active());
+        assert!((sim.remaining_duration().as_secs_f64() - 0.12).abs() < 1e-9);
+        sim.tick(Duration::from_millis(120));
+        assert!(!sim.is_dwelling());
+
+        sim.place_with_dwell()?;
+        assert!(!sim.is_active());
+        assert!((sim.remaining_duration().as_secs_f64() - 0.075).abs() < 1e-9);
+        sim.tick(Duration::from_millis(75));
+        assert!(!sim.is_dwelling());
 
         // Independent top and bottom ring-light state
         sim.set_brightness(CameraChannel::Top, 200)?;
