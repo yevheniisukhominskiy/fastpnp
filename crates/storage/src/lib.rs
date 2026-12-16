@@ -1,5 +1,9 @@
 //! Project persistence and file format adapters for FastPnP.
 
+pub mod openpnp_xml;
+
+pub use openpnp_xml::{import_openpnp_xml, OpenPnpImportReport};
+
 use fastpnp_engine::{Command, Engine, Package, Part, Placement, Project, CURRENT_SCHEMA_VERSION};
 use fastpnp_units::{Deg, Location, Mm};
 use std::path::Path;
@@ -25,6 +29,9 @@ pub enum StorageError {
         /// Highest schema version supported by this build.
         max_supported: u32,
     },
+    /// OpenPnP XML parsing or semantic error.
+    #[error("OpenPnP XML parse error: {0}")]
+    XmlParse(String),
     /// Syntax or numeric error in a KiCad `.pos` / CSV file with 1-based line context.
     #[error("KiCad position parse error on line {line}: {message}")]
     PosParse {
