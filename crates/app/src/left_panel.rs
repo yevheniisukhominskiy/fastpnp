@@ -9,9 +9,10 @@ use egui::{
     Align2, Color32, ColorImage, CornerRadius, FontId, Pos2, Rect, RichText, Sense, StrokeKind,
     TextureHandle, TextureOptions, Ui, Vec2,
 };
-use fastpnp_engine::Project;
+use fastpnp_engine::{Command, Engine, Project};
 use fastpnp_hal::{
-    Actuator, Camera, CameraChannel, Light, MotionController, SimulatedCamera, SimulatedController,
+    Actuator, Camera, CameraChannel, HalError, Light, MotionController, SimulatedCamera,
+    SimulatedController,
 };
 use fastpnp_units::{Deg, Location, Mm};
 
@@ -35,6 +36,28 @@ impl CameraLayout {
         }
     }
 }
+
+/// Axis selector for manual jogging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JogAxis {
+    /// Machine X axis (mm).
+    X,
+    /// Machine Y axis (mm).
+    Y,
+    /// Machine Z axis (mm).
+    Z,
+    /// Nozzle rotation C axis (degrees).
+    C,
+}
+
+/// Supported manual jog step increments in millimeters (XYZ) or degrees (C).
+pub const JOG_STEP_PRESETS: &[(f64, &str)] = &[
+    (50.0, "50"),
+    (10.0, "10"),
+    (1.0, "1.0"),
+    (0.1, "0.1"),
+    (0.01, "0.01"),
+];
 
 /// Active sub-tab in the bottom-left Machine Controls panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,16 +113,59 @@ impl LeftSidebarState {
     pub fn effective_speed_mm_s(&self) -> f64 {
         (f64::from(self.speed_percent) / 100.0 * 250.0).max(5.0)
     }
+
+    /// Home all machine axes on `controller`.
+    pub fn home_machine(&self, controller: &mut SimulatedController) -> Result<(), HalError> {
+        controller.home()
+    }
+
+    /// Jog a single `axis` by `sign * self.jog_step` relative to `controller.target_position()`.
+    ///
+    /// Auto-homes the simulated controller if it has not been homed yet, then issues a smooth
+    /// interpolated move and returns the resulting target [`Location`].
+    pub fn jog_axis(
+        &self,
+        controller: &mut SimulatedController,
+        axis: JogAxis,
+        sign: f64,
+    ) -> Result<Location, HalError> {
+        if !controller.is_homed() {
+            controller.home()?;
+        }
+        let base = controller.target_position();
+        let delta = sign * self.jog_step;
+        let next = match axis {
+            JogAxis::X => Location {
+                x: Mm(base.x.0 + delta),
+                ..base
+            },
+            JogAxis::Y => Location {
+                y: Mm(base.y.0 + delta),
+                ..base
+            },
+            JogAxis::Z => Location {
+                z: Mm(base.z.0 + delta),
+                ..base
+            },
+            JogAxis::C => Location {
+                rotation: Deg(base.rotation.0 + delta),
+                ..base
+            },
+        };
+        controller.move_to(next, self.effective_speed_mm_s())?;
+        Ok(next)
+    }
 }
 
 /// Render the complete OpenPnP-style left sidebar (Cameras on top, Machine Controls below).
 pub fn render_left_sidebar(
     ui: &mut Ui,
     state: &mut LeftSidebarState,
-    project: &Project,
+    engine: &mut Engine,
     controller: &mut SimulatedController,
     logs: &mut Vec<String>,
 ) {
+    state.safe_z_mm = engine.project().head_config.safe_z.0;
     // 1. Cameras Section Header & Layout ComboBox
     ui.horizontal(|ui| {
         ui.label(RichText::new("Cameras").strong());
@@ -128,12 +194,12 @@ pub fn render_left_sidebar(
     });
 
     // Update Top camera synthetic marker offset based on nearest board target to live head XY.
-    update_top_camera_tracking(state, project, controller.position());
+    update_top_camera_tracking(state, engine.project(), controller.position());
     update_bottom_camera_tracking(state, controller);
 
-    // Reserve fixed height at bottom for Machine Control panel (~275 px) so cameras share remaining height cleanly.
+    // Reserve fixed height at bottom for Machine Control panel (~308 px) so cameras share remaining height cleanly.
     let total_avail = ui.available_height();
-    let control_panel_h = 278.0_f32;
+    let control_panel_h = 308.0_f32;
     let cams_total_h = (total_avail - control_panel_h - 14.0).max(180.0);
 
     match state.camera_layout {
@@ -186,7 +252,7 @@ pub fn render_left_sidebar(
     ui.separator();
 
     // 2. Machine Control Panel (Bottom-Left)
-    render_machine_control_panel(ui, state, controller, logs);
+    render_machine_control_panel(ui, state, engine, controller, logs);
 }
 
 fn update_top_camera_tracking(state: &mut LeftSidebarState, project: &Project, head_pos: Location) {
@@ -427,6 +493,7 @@ fn render_single_camera_viewport(
 fn render_machine_control_panel(
     ui: &mut Ui,
     state: &mut LeftSidebarState,
+    engine: &mut Engine,
     controller: &mut SimulatedController,
     logs: &mut Vec<String>,
 ) {
@@ -448,6 +515,40 @@ fn render_machine_control_panel(
             });
         });
 
+    // Live DRO coordinate readout bar right inside the Jog panel
+    let pos = controller.position();
+    let motion_tag = if controller.is_moving() {
+        RichText::new("MOVING")
+            .monospace()
+            .size(10.5)
+            .color(ACCENT_CYAN)
+    } else {
+        RichText::new("IDLE")
+            .monospace()
+            .size(10.5)
+            .color(ACCENT_EMERALD)
+    };
+    egui::Frame::NONE
+        .fill(Color32::from_rgb(18, 22, 29))
+        .stroke(stroke(1.0, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(6, 3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "X:{:6.2} Y:{:6.2} Z:{:5.2} C:{:5.1}°",
+                        pos.x.0, pos.y.0, pos.z.0, pos.rotation.0
+                    ))
+                    .monospace()
+                    .size(11.0),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(motion_tag);
+                });
+            });
+        });
+
     // Sub-tabs: Motion | Actuators | Safety
     ui.horizontal(|ui| {
         ui.selectable_value(&mut state.control_tab, MachineControlTab::Motion, "Motion");
@@ -464,14 +565,42 @@ fn render_machine_control_panel(
         MachineControlTab::Actuators => render_actuators_subtab(ui, controller, logs),
         MachineControlTab::Safety => {
             ui.add_space(4.0);
+            let mut cfg = engine.project().head_config;
+            let mut changed = false;
             ui.horizontal(|ui| {
-                ui.label("Safe Z Height (mm):");
-                ui.add(
-                    egui::DragValue::new(&mut state.safe_z_mm)
-                        .speed(0.2)
-                        .range(0.0..=30.0),
-                );
+                ui.label("Safe Z (mm):");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut cfg.safe_z.0)
+                            .speed(0.2)
+                            .range(0.0..=30.0),
+                    )
+                    .changed();
             });
+            ui.horizontal(|ui| {
+                ui.label("Cam Offset X:");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut cfg.nozzle_to_camera_offset.x.0)
+                            .speed(0.1)
+                            .range(-100.0..=100.0),
+                    )
+                    .changed();
+                ui.label("Y:");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut cfg.nozzle_to_camera_offset.y.0)
+                            .speed(0.1)
+                            .range(-100.0..=100.0),
+                    )
+                    .changed();
+            });
+            if changed {
+                state.safe_z_mm = cfg.safe_z.0;
+                if let Err(err) = engine.execute(Command::SetHeadConfig(cfg)) {
+                    logs.push(format!("SetHeadConfig error: {err}"));
+                }
+            }
             ui.label(
                 RichText::new("Simulator soft limits active. Homing required before jogging.")
                     .small()
@@ -488,7 +617,6 @@ fn render_motion_dpad(
     logs: &mut Vec<String>,
 ) {
     let speed = state.effective_speed_mm_s();
-    let step = state.jog_step;
     let target_base = controller.target_position();
 
     ui.horizontal(|ui| {
@@ -502,7 +630,7 @@ fn render_motion_dpad(
                 .on_hover_text("Home all machine axes (G28)")
                 .clicked()
             {
-                if let Err(e) = controller.home() {
+                if let Err(e) = state.home_machine(controller) {
                     logs.push(format!("ERROR: Home failed: {e}"));
                 } else {
                     logs.push("Machine homed to (0, 0, 0, 0)".to_string());
@@ -553,15 +681,7 @@ fn render_motion_dpad(
                         .on_hover_text("Jog Y+ (North)")
                         .clicked()
                     {
-                        jog_to(
-                            controller,
-                            Location {
-                                y: Mm(target_base.y.0 + step),
-                                ..target_base
-                            },
-                            speed,
-                            logs,
-                        );
+                        run_jog_axis(state, controller, JogAxis::Y, 1.0, logs);
                     }
                     ui.label("");
                     ui.end_row();
@@ -571,15 +691,7 @@ fn render_motion_dpad(
                         .on_hover_text("Jog X- (West)")
                         .clicked()
                     {
-                        jog_to(
-                            controller,
-                            Location {
-                                x: Mm(target_base.x.0 - step),
-                                ..target_base
-                            },
-                            speed,
-                            logs,
-                        );
+                        run_jog_axis(state, controller, JogAxis::X, -1.0, logs);
                     }
                     if ui
                         .add(egui::Button::new("P").min_size(btn_sz))
@@ -603,15 +715,7 @@ fn render_motion_dpad(
                         .on_hover_text("Jog X+ (East)")
                         .clicked()
                     {
-                        jog_to(
-                            controller,
-                            Location {
-                                x: Mm(target_base.x.0 + step),
-                                ..target_base
-                            },
-                            speed,
-                            logs,
-                        );
+                        run_jog_axis(state, controller, JogAxis::X, 1.0, logs);
                     }
                     ui.end_row();
 
@@ -621,15 +725,7 @@ fn render_motion_dpad(
                         .on_hover_text("Jog Y- (South)")
                         .clicked()
                     {
-                        jog_to(
-                            controller,
-                            Location {
-                                y: Mm(target_base.y.0 - step),
-                                ..target_base
-                            },
-                            speed,
-                            logs,
-                        );
+                        run_jog_axis(state, controller, JogAxis::Y, -1.0, logs);
                     }
                     ui.label("");
                     ui.end_row();
@@ -644,15 +740,7 @@ fn render_motion_dpad(
                     .on_hover_text("Rotate nozzle CCW")
                     .clicked()
                 {
-                    jog_to(
-                        controller,
-                        Location {
-                            rotation: Deg(target_base.rotation.0 - step),
-                            ..target_base
-                        },
-                        speed,
-                        logs,
-                    );
+                    run_jog_axis(state, controller, JogAxis::C, -1.0, logs);
                 }
                 if ui
                     .add(egui::Button::new("0°").min_size(c_sz))
@@ -674,15 +762,7 @@ fn render_motion_dpad(
                     .on_hover_text("Rotate nozzle CW")
                     .clicked()
                 {
-                    jog_to(
-                        controller,
-                        Location {
-                            rotation: Deg(target_base.rotation.0 + step),
-                            ..target_base
-                        },
-                        speed,
-                        logs,
-                    );
+                    run_jog_axis(state, controller, JogAxis::C, 1.0, logs);
                 }
             });
         });
@@ -696,15 +776,7 @@ fn render_motion_dpad(
                 .on_hover_text("Raise Z")
                 .clicked()
             {
-                jog_to(
-                    controller,
-                    Location {
-                        z: Mm(target_base.z.0 + step),
-                        ..target_base
-                    },
-                    speed,
-                    logs,
-                );
+                run_jog_axis(state, controller, JogAxis::Z, 1.0, logs);
             }
             if ui
                 .add(egui::Button::new("SZ").min_size(btn_sz))
@@ -726,30 +798,16 @@ fn render_motion_dpad(
                 .on_hover_text("Lower Z")
                 .clicked()
             {
-                jog_to(
-                    controller,
-                    Location {
-                        z: Mm(target_base.z.0 - step),
-                        ..target_base
-                    },
-                    speed,
-                    logs,
-                );
+                run_jog_axis(state, controller, JogAxis::Z, -1.0, logs);
             }
         });
 
         ui.add_space(4.0);
 
-        // Column 4: Distance Step Presets (`100`, `10`, `1.0`, `0.1`, `0.01` mm/deg)
+        // Column 4: Distance Step Presets (`50`, `10`, `1.0`, `0.1`, `0.01` mm/deg)
         ui.vertical(|ui| {
             ui.label(RichText::new("Step [mm]").small().color(TEXT_MUTED));
-            for &(val, label) in &[
-                (100.0, "100"),
-                (10.0, "10"),
-                (1.0, "1.0"),
-                (0.1, "0.1"),
-                (0.01, "0.01"),
-            ] {
+            for &(val, label) in JOG_STEP_PRESETS {
                 let selected = (state.jog_step - val).abs() < 1e-6;
                 if ui
                     .add_sized([44.0, 20.0], egui::SelectableLabel::new(selected, label))
@@ -820,6 +878,21 @@ fn render_actuators_subtab(
     }
 }
 
+fn run_jog_axis(
+    state: &LeftSidebarState,
+    controller: &mut SimulatedController,
+    axis: JogAxis,
+    sign: f64,
+    logs: &mut Vec<String>,
+) {
+    if !controller.is_homed() {
+        logs.push("Auto-homed simulator before manual jog".to_string());
+    }
+    if let Err(err) = state.jog_axis(controller, axis, sign) {
+        logs.push(format!("Jog error: {err}"));
+    }
+}
+
 fn jog_to(
     controller: &mut SimulatedController,
     target: Location,
@@ -832,5 +905,54 @@ fn jog_to(
     }
     if let Err(err) = controller.move_to(target, speed_mm_s) {
         logs.push(format!("Jog error: {err}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn jog_presets_and_axis_moves_update_position_smoothly() -> Result<(), HalError> {
+        // Verify expected step sizes (50, 10, 1.0, 0.1, 0.01)
+        let values: Vec<f64> = JOG_STEP_PRESETS.iter().map(|(v, _)| *v).collect();
+        for required in [50.0, 10.0, 1.0, 0.1, 0.01] {
+            assert!(values.iter().any(|v| (*v - required).abs() < 1e-9));
+        }
+
+        let mut state = LeftSidebarState {
+            jog_step: 10.0,
+            speed_percent: 40.0, // 100 mm/s
+            ..LeftSidebarState::default()
+        };
+        let mut sim = SimulatedController::new();
+        state.home_machine(&mut sim)?;
+        assert!(sim.is_homed());
+
+        // Jog X+ by 10 mm -> verify smooth intermediate position mid-flight
+        let target_x = state.jog_axis(&mut sim, JogAxis::X, 1.0)?;
+        assert_eq!(target_x.x, Mm(10.0));
+        assert!(sim.is_moving());
+        sim.tick(Duration::from_millis(50)); // 50ms @ 100mm/s = 5.0 mm
+        assert!((sim.position().x.0 - 5.0).abs() < 1e-6);
+        sim.tick(Duration::from_millis(50));
+        assert!((sim.position().x.0 - 10.0).abs() < 1e-6);
+
+        // Jog X-, Y+, Y-, Z+, Z-, C+, C- with 1.0 mm/deg step
+        state.jog_step = 1.0;
+        let _ = state.jog_axis(&mut sim, JogAxis::X, -1.0)?;
+        let _ = state.jog_axis(&mut sim, JogAxis::Y, 1.0)?;
+        let _ = state.jog_axis(&mut sim, JogAxis::Y, -1.0)?;
+        let _ = state.jog_axis(&mut sim, JogAxis::Z, 1.0)?;
+        let _ = state.jog_axis(&mut sim, JogAxis::Z, -1.0)?;
+        let _ = state.jog_axis(&mut sim, JogAxis::C, 1.0)?;
+        let final_target = state.jog_axis(&mut sim, JogAxis::C, -1.0)?;
+        sim.tick(Duration::from_secs(2));
+        assert!((sim.position().x.0 - final_target.x.0).abs() < 1e-6);
+        assert!((sim.position().y.0 - final_target.y.0).abs() < 1e-6);
+        assert!((sim.position().z.0 - final_target.z.0).abs() < 1e-6);
+        assert!((sim.position().rotation.0 - final_target.rotation.0).abs() < 1e-6);
+        Ok(())
     }
 }
