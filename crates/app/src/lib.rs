@@ -720,6 +720,7 @@ impl eframe::App for FastPnpDesktopApp {
                 &mut self.viewport,
                 &mut self.engine,
                 &self.controller,
+                &self.left_sidebar,
                 self.placed_count,
                 self.auto_job_running,
                 &mut self.logs,

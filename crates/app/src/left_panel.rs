@@ -15,6 +15,10 @@ use fastpnp_hal::{
     SimulatedController,
 };
 use fastpnp_units::{Deg, Location, Mm};
+use fastpnp_vision::{
+    detect_bottom_part_alignment, detect_circular_fiducial, FiducialDetection, FiducialParams,
+    PartAlignment, PartAlignmentParams,
+};
 
 /// Display arrangement for the left-hand camera viewports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +86,12 @@ pub struct LeftSidebarState {
     pub top_tex: Option<TextureHandle>,
     /// Cached `egui` GPU texture for Bottom camera.
     pub bottom_tex: Option<TextureHandle>,
+    /// Render live `fastpnp-vision` detection markers on camera viewports.
+    pub show_vision_overlay: bool,
+    /// Most recent top-camera circular fiducial detection result.
+    pub last_fiducial: Option<FiducialDetection>,
+    /// Most recent bottom-camera SMD part alignment detection result.
+    pub last_part_alignment: Option<PartAlignment>,
     /// Active sub-tab in Machine Control.
     pub control_tab: MachineControlTab,
     /// Selected jog increment in mm (for XYZ) or degrees (for C).
@@ -100,6 +110,9 @@ impl Default for LeftSidebarState {
             bottom_cam: SimulatedCamera::new(CameraChannel::Bottom, 180, 135).ok(),
             top_tex: None,
             bottom_tex: None,
+            show_vision_overlay: true,
+            last_fiducial: None,
+            last_part_alignment: None,
             control_tab: MachineControlTab::Motion,
             jog_step: 10.0,
             speed_percent: 65.0,
@@ -157,6 +170,75 @@ impl LeftSidebarState {
     }
 }
 
+/// Computed crosshair and millimeter scale tick geometry for a camera viewport.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CameraReticleGeometry {
+    /// Exact center point of the camera viewport (`rect.center()`).
+    pub center: Pos2,
+    /// Full-width horizontal optical crosshair line.
+    pub horiz_line: [Pos2; 2],
+    /// Lower vertical optical crosshair segment (`center.y..=rect.bottom()`).
+    pub vert_lower_line: [Pos2; 2],
+    /// Upper vertical orientation segment (`rect.top()..=center.y`).
+    pub vert_upper_line: [Pos2; 2],
+    /// Graduated 1 mm / 5 mm scale tick segments `(segment, is_major_5mm)`.
+    pub scale_ticks: Vec<([Pos2; 2], bool)>,
+}
+
+/// Compute strictly centered crosshair lines and in-bounds millimeter scale ticks for `rect`.
+pub fn compute_reticle_geometry(rect: Rect, px_per_mm: f32) -> CameraReticleGeometry {
+    let center = rect.center();
+    let step = px_per_mm.max(2.0);
+    let mut scale_ticks = Vec::new();
+
+    // Horizontal scale ticks along center.y
+    let max_x_steps = ((rect.width() * 0.5) / step).floor() as i32;
+    for i in 1..=max_x_steps {
+        let is_major = i % 5 == 0;
+        let half_tick = if is_major { 6.5_f32 } else { 3.5_f32 };
+        let offset = (i as f32) * step;
+        for x in [center.x - offset, center.x + offset] {
+            if x > rect.left() + 2.0 && x < rect.right() - 2.0 {
+                let y0 = (center.y - half_tick).max(rect.top());
+                let y1 = (center.y + half_tick).min(rect.bottom());
+                scale_ticks.push(([Pos2::new(x, y0), Pos2::new(x, y1)], is_major));
+            }
+        }
+    }
+
+    // Vertical scale ticks along center.x
+    let max_y_steps = ((rect.height() * 0.5) / step).floor() as i32;
+    for i in 1..=max_y_steps {
+        let is_major = i % 5 == 0;
+        let half_tick = if is_major { 6.5_f32 } else { 3.5_f32 };
+        let offset = (i as f32) * step;
+        for y in [center.y - offset, center.y + offset] {
+            if y > rect.top() + 2.0 && y < rect.bottom() - 2.0 {
+                let x0 = (center.x - half_tick).max(rect.left());
+                let x1 = (center.x + half_tick).min(rect.right());
+                scale_ticks.push(([Pos2::new(x0, y), Pos2::new(x1, y)], is_major));
+            }
+        }
+    }
+
+    CameraReticleGeometry {
+        center,
+        horiz_line: [
+            Pos2::new(rect.left(), center.y),
+            Pos2::new(rect.right(), center.y),
+        ],
+        vert_lower_line: [
+            Pos2::new(center.x, center.y),
+            Pos2::new(center.x, rect.bottom()),
+        ],
+        vert_upper_line: [
+            Pos2::new(center.x, rect.top()),
+            Pos2::new(center.x, center.y),
+        ],
+        scale_ticks,
+    }
+}
+
 /// Render the complete OpenPnP-style left sidebar (Cameras on top, Machine Controls below).
 pub fn render_left_sidebar(
     ui: &mut Ui,
@@ -193,19 +275,53 @@ pub fn render_left_sidebar(
         });
     });
 
-    // Update Top camera synthetic marker offset based on nearest board target to live head XY.
+    // Quick camera, ring-light, and vision overlay toggle bar
+    ui.horizontal(|ui| {
+        ui.selectable_value(
+            &mut state.camera_layout,
+            CameraLayout::ShowBothStacked,
+            "Both",
+        );
+        ui.selectable_value(&mut state.camera_layout, CameraLayout::TopOnly, "Top");
+        ui.selectable_value(&mut state.camera_layout, CameraLayout::BottomOnly, "Bottom");
+        ui.separator();
+
+        let mut top_led = controller.is_enabled(CameraChannel::Top);
+        if ui
+            .toggle_value(&mut top_led, "Top LED")
+            .on_hover_text("Toggle Top camera ring light")
+            .changed()
+        {
+            let _ = controller.set_enabled(CameraChannel::Top, top_led);
+        }
+
+        let mut bot_led = controller.is_enabled(CameraChannel::Bottom);
+        if ui
+            .toggle_value(&mut bot_led, "Bot LED")
+            .on_hover_text("Toggle Bottom camera ring light")
+            .changed()
+        {
+            let _ = controller.set_enabled(CameraChannel::Bottom, bot_led);
+        }
+
+        ui.toggle_value(&mut state.show_vision_overlay, "Vision")
+            .on_hover_text("Toggle live fastpnp-vision fiducial & part overlay");
+    });
+
+    // Update Top camera synthetic marker offset based on nearest board target to camera optical XY.
     update_top_camera_tracking(state, engine.project(), controller.position());
     update_bottom_camera_tracking(state, controller);
 
     // Reserve fixed height at bottom for Machine Control panel (~308 px) so cameras share remaining height cleanly.
     let total_avail = ui.available_height();
     let control_panel_h = 308.0_f32;
-    let cams_total_h = (total_avail - control_panel_h - 14.0).max(180.0);
+    let cams_total_h = (total_avail - control_panel_h - 14.0).max(160.0);
 
     match state.camera_layout {
         CameraLayout::ShowBothStacked => {
-            let each_h = ((cams_total_h - 6.0) * 0.5).max(85.0);
-            render_single_camera_viewport(
+            let each_h = ((cams_total_h - 6.0) * 0.5).max(80.0);
+            let show_vision = state.show_vision_overlay;
+            let top_det = render_single_camera_viewport(
                 ui,
                 each_h,
                 "Top",
@@ -213,8 +329,10 @@ pub fn render_left_sidebar(
                 state.top_cam.as_mut(),
                 &mut state.top_tex,
                 controller,
+                show_vision,
             );
-            render_single_camera_viewport(
+            state.last_fiducial = top_det.0;
+            let bot_det = render_single_camera_viewport(
                 ui,
                 each_h,
                 "Bottom",
@@ -222,10 +340,13 @@ pub fn render_left_sidebar(
                 state.bottom_cam.as_mut(),
                 &mut state.bottom_tex,
                 controller,
+                show_vision,
             );
+            state.last_part_alignment = bot_det.1;
         }
         CameraLayout::TopOnly => {
-            render_single_camera_viewport(
+            let show_vision = state.show_vision_overlay;
+            let top_det = render_single_camera_viewport(
                 ui,
                 cams_total_h,
                 "Top",
@@ -233,10 +354,13 @@ pub fn render_left_sidebar(
                 state.top_cam.as_mut(),
                 &mut state.top_tex,
                 controller,
+                show_vision,
             );
+            state.last_fiducial = top_det.0;
         }
         CameraLayout::BottomOnly => {
-            render_single_camera_viewport(
+            let show_vision = state.show_vision_overlay;
+            let bot_det = render_single_camera_viewport(
                 ui,
                 cams_total_h,
                 "Bottom",
@@ -244,7 +368,9 @@ pub fn render_left_sidebar(
                 state.bottom_cam.as_mut(),
                 &mut state.bottom_tex,
                 controller,
+                show_vision,
             );
+            state.last_part_alignment = bot_det.1;
         }
     }
 
@@ -260,7 +386,21 @@ fn update_top_camera_tracking(state: &mut LeftSidebarState, project: &Project, h
         return;
     };
 
-    // Find nearest fiducial, placement, or feeder pocket in machine XY.
+    // Compute the top camera's physical optical axis XY (nozzle XY - nozzle_to_camera_offset).
+    // Wait: HeadConfig::camera_to_nozzle adds `nozzle_to_camera_offset` to camera_head_pos,
+    // so when the nozzle is at `head_pos`, the camera is looking at `head_pos - offset`? Wait:
+    // Let's check HeadConfig::camera_to_nozzle in crates/engine/src/lib.rs:
+    // camera_to_nozzle(camera_aligned_head_pos) = camera_aligned_head_pos + offset.
+    // That means when the head is at `head_pos`, the camera is centered at `head_pos + offset`!
+    // Wait: if nozzle is at `P`, then camera views `P + offset`? Wait: if head moves to `C` so camera is over feature `F`,
+    // then `F = C + offset`, so `nozzle_to_move_to_F = C + offset = F`!
+    // Let's double check! In HeadConfig:
+    // "The downward-looking top camera is mounted at `nozzle_to_camera_offset` relative to the nozzle (`camera_world_xy = head_xy + nozzle_to_camera_offset`)."
+    // YES! So when head is at `head_pos`, camera sees `head_pos + nozzle_to_camera_offset`!
+    let cam_x = head_pos.x.0 + project.head_config.nozzle_to_camera_offset.x.0;
+    let cam_y = head_pos.y.0 + project.head_config.nozzle_to_camera_offset.y.0;
+
+    // Find nearest fiducial, placement, or feeder pocket relative to camera optical axis XY.
     let mut best_dx_mm = 999.0_f64;
     let mut best_dy_mm = 999.0_f64;
     let mut best_dist_sq = f64::MAX;
@@ -268,8 +408,8 @@ fn update_top_camera_tracking(state: &mut LeftSidebarState, project: &Project, h
     let origin = project.board.origin;
     for fid in &project.board.fiducials {
         let m = board_to_machine(origin, fid.location);
-        let dx = m.x.0 - head_pos.x.0;
-        let dy = m.y.0 - head_pos.y.0;
+        let dx = m.x.0 - cam_x;
+        let dy = m.y.0 - cam_y;
         let d2 = dx * dx + dy * dy;
         if d2 < best_dist_sq {
             best_dist_sq = d2;
@@ -279,8 +419,8 @@ fn update_top_camera_tracking(state: &mut LeftSidebarState, project: &Project, h
     }
     for p in &project.board.placements {
         let m = board_to_machine(origin, p.location);
-        let dx = m.x.0 - head_pos.x.0;
-        let dy = m.y.0 - head_pos.y.0;
+        let dx = m.x.0 - cam_x;
+        let dy = m.y.0 - cam_y;
         let d2 = dx * dx + dy * dy;
         if d2 < best_dist_sq {
             best_dist_sq = d2;
@@ -293,8 +433,8 @@ fn update_top_camera_tracking(state: &mut LeftSidebarState, project: &Project, h
         let dist = (f.current_index as f64) * f.pitch_mm.0;
         let fx = f.start_pos.x.0 + dist * rad.cos();
         let fy = f.start_pos.y.0 + dist * rad.sin();
-        let dx = fx - head_pos.x.0;
-        let dy = fy - head_pos.y.0;
+        let dx = fx - cam_x;
+        let dy = fy - cam_y;
         let d2 = dx * dx + dy * dy;
         if d2 < best_dist_sq {
             best_dist_sq = d2;
@@ -321,6 +461,7 @@ fn update_bottom_camera_tracking(state: &mut LeftSidebarState, controller: &Simu
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_single_camera_viewport(
     ui: &mut Ui,
     height: f32,
@@ -329,13 +470,32 @@ fn render_single_camera_viewport(
     camera: Option<&mut SimulatedCamera>,
     tex_slot: &mut Option<TextureHandle>,
     controller: &mut SimulatedController,
-) {
+    show_vision_overlay: bool,
+) -> (Option<FiducialDetection>, Option<PartAlignment>) {
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
 
+    let mut fid_det = None;
+    let mut part_det = None;
+    let mut frame_res = (180_u32, 135_u32);
+
     // Capture & upload synthetic camera frame into GPU texture
     if let Some(cam) = camera {
+        frame_res = cam.resolution();
         if let Ok(frame) = cam.capture_frame() {
+            if show_vision_overlay {
+                match channel {
+                    CameraChannel::Top => {
+                        fid_det = detect_circular_fiducial(&frame, &FiducialParams::default()).ok();
+                    }
+                    CameraChannel::Bottom => {
+                        part_det =
+                            detect_bottom_part_alignment(&frame, &PartAlignmentParams::default())
+                                .ok();
+                    }
+                }
+            }
+
             let color_img = ColorImage::from_rgba_unmultiplied(
                 [frame.width as usize, frame.height as usize],
                 &frame.rgba,
@@ -369,33 +529,26 @@ fn render_single_camera_viewport(
         painter.image(tex.id(), rect, uv, tint);
     }
 
-    // OpenPnP Optical Reticle Overlay:
-    // - Red horizontal & vertical crosshair lines
-    // - Cyan top orientation line + orientation circle
-    // - Center red circle + gray square
-    let center = rect.center();
-    painter.line_segment(
-        [
-            Pos2::new(rect.left(), center.y),
-            Pos2::new(rect.right(), center.y),
-        ],
-        stroke(1.2, RETICLE_RED),
-    );
-    painter.line_segment(
-        [
-            Pos2::new(center.x, center.y),
-            Pos2::new(center.x, rect.bottom()),
-        ],
-        stroke(1.2, RETICLE_RED),
-    );
+    // OpenPnP Optical Reticle + Graduated Millimeter Scale Overlay (1 mm = 14 native px)
+    let scale_x = rect.width() / (frame_res.0.max(1) as f32);
+    let scale_y = rect.height() / (frame_res.1.max(1) as f32);
+    let screen_px_per_mm = 14.0_f32 * scale_x.min(scale_y);
+    let reticle = compute_reticle_geometry(rect, screen_px_per_mm);
+    let center = reticle.center;
+
+    painter.line_segment(reticle.horiz_line, stroke(1.2, RETICLE_RED));
+    painter.line_segment(reticle.vert_lower_line, stroke(1.2, RETICLE_RED));
     // Cyan upper half-axis + upper reference circle (exact OpenPnP signature!)
-    painter.line_segment(
-        [
-            Pos2::new(center.x, rect.top()),
-            Pos2::new(center.x, center.y),
-        ],
-        stroke(1.3, ACCENT_CYAN),
-    );
+    painter.line_segment(reticle.vert_upper_line, stroke(1.3, ACCENT_CYAN));
+    for (seg, is_major) in reticle.scale_ticks {
+        let tick_color = if is_major {
+            Color32::from_rgba_unmultiplied(248, 113, 113, 210)
+        } else {
+            Color32::from_rgba_unmultiplied(248, 113, 113, 130)
+        };
+        painter.line_segment(seg, stroke(1.0, tick_color));
+    }
+
     let upper_circle_center = Pos2::new(center.x, rect.top() + rect.height() * 0.17);
     painter.circle_stroke(
         upper_circle_center,
@@ -412,6 +565,33 @@ fn render_single_camera_viewport(
         StrokeKind::Inside,
     );
     painter.circle_stroke(center, 11.5, stroke(1.3, RETICLE_RED));
+
+    // Optional live Vision detection overlay
+    if let Some(det) = fid_det {
+        let sx = rect.left() + (det.center_x_px as f32) * scale_x;
+        let sy = rect.top() + (det.center_y_px as f32) * scale_y;
+        let det_pt = Pos2::new(sx, sy);
+        let r_scr = (det.radius_px as f32) * scale_x.min(scale_y);
+        painter.circle_stroke(det_pt, r_scr.max(4.0), stroke(1.6, ACCENT_EMERALD));
+        painter.circle_filled(det_pt, 2.5, ACCENT_EMERALD);
+    }
+    if let Some(align) = part_det {
+        let sx = rect.left() + (align.center_x_px as f32) * scale_x;
+        let sy = rect.top() + (align.center_y_px as f32) * scale_y;
+        let det_pt = Pos2::new(sx, sy);
+        let rad = (align.rotation.0 as f32).to_radians();
+        let half_len = (align.major_length_px as f32 * 0.5) * scale_x.min(scale_y);
+        let p0 = Pos2::new(
+            det_pt.x - rad.cos() * half_len,
+            det_pt.y + rad.sin() * half_len,
+        );
+        let p1 = Pos2::new(
+            det_pt.x + rad.cos() * half_len,
+            det_pt.y - rad.sin() * half_len,
+        );
+        painter.line_segment([p0, p1], stroke(1.8, ACCENT_EMERALD));
+        painter.circle_filled(det_pt, 2.5, ACCENT_EMERALD);
+    }
 
     // Top-right ring-light toggle button
     let light_rect = Rect::from_min_size(
@@ -481,13 +661,22 @@ fn render_single_camera_viewport(
         Color32::WHITE,
     );
 
-    // Subtle viewport border
+    // Subtle viewport border + scale legend
+    painter.text(
+        Pos2::new(rect.right() - 8.0, rect.bottom() - 8.0),
+        Align2::RIGHT_BOTTOM,
+        "1 div = 1.0 mm",
+        FontId::monospace(9.5),
+        Color32::from_rgba_unmultiplied(203, 213, 225, 180),
+    );
     painter.rect_stroke(
         rect,
         CornerRadius::same(4),
         stroke(1.0, BORDER_SUBTLE),
         StrokeKind::Inside,
     );
+
+    (fid_det, part_det)
 }
 
 fn render_machine_control_panel(
@@ -953,6 +1142,52 @@ mod tests {
         assert!((sim.position().y.0 - final_target.y.0).abs() < 1e-6);
         assert!((sim.position().z.0 - final_target.z.0).abs() < 1e-6);
         assert!((sim.position().rotation.0 - final_target.rotation.0).abs() < 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn camera_reticle_stays_centered_on_resize_and_vision_runs_on_simulated_frames(
+    ) -> Result<(), HalError> {
+        // Verify crosshair remains strictly centered across diverse panel sizes
+        for (min_pt, size) in [
+            (Pos2::new(0.0, 28.0), Vec2::new(305.0, 120.0)),
+            (Pos2::new(10.0, 40.0), Vec2::new(420.0, 280.0)),
+            (Pos2::new(5.0, 100.0), Vec2::new(260.0, 90.0)),
+        ] {
+            let rect = Rect::from_min_size(min_pt, size);
+            let geom = compute_reticle_geometry(rect, 14.0);
+            assert_eq!(geom.center, rect.center());
+            assert_eq!(geom.horiz_line[0].y, rect.center().y);
+            assert_eq!(geom.horiz_line[1].y, rect.center().y);
+            assert_eq!(geom.vert_upper_line[0].x, rect.center().x);
+            assert!(!geom.scale_ticks.is_empty());
+            for (seg, _) in geom.scale_ticks {
+                assert!(rect.contains(seg[0]));
+                assert!(rect.contains(seg[1]));
+            }
+        }
+
+        // Verify Top and Bottom SimulatedCamera frames capture and feed fastpnp_vision cleanly
+        let mut state = LeftSidebarState::default();
+        let mut sim = SimulatedController::new();
+        sim.set_enabled(CameraChannel::Top, true)?;
+        sim.set_enabled(CameraChannel::Bottom, false)?;
+        assert!(sim.is_enabled(CameraChannel::Top));
+        assert!(!sim.is_enabled(CameraChannel::Bottom));
+
+        if let Some(cam) = state.top_cam.as_mut() {
+            cam.set_marker_offset(0, 0);
+            let frame = cam.capture_frame()?;
+            let det = detect_circular_fiducial(&frame, &FiducialParams::default());
+            assert!(det.is_ok());
+        }
+        if let Some(cam) = state.bottom_cam.as_mut() {
+            cam.set_marker_offset(0, 0);
+            let frame = cam.capture_frame()?;
+            let align = detect_bottom_part_alignment(&frame, &PartAlignmentParams::default());
+            assert!(align.is_ok());
+        }
+
         Ok(())
     }
 }

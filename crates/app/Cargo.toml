@@ -12,6 +12,7 @@ fastpnp-engine.workspace = true
 fastpnp-hal.workspace = true
 fastpnp-storage.workspace = true
 fastpnp-units.workspace = true
+fastpnp-vision.workspace = true
 eframe.workspace = true
 egui.workspace = true
 egui_extras.workspace = true
