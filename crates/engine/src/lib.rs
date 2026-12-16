@@ -570,6 +570,15 @@ impl Engine {
         }
     }
 
+    /// Construct an [`Engine`] taking ownership of an already-loaded [`Project`] with empty undo/redo stacks.
+    pub fn from_project(project: Project) -> Self {
+        Self {
+            project,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        }
+    }
+
     /// Read-only access to the current project. Does not modify undo/redo history.
     pub fn project(&self) -> &Project {
         &self.project

@@ -4,9 +4,10 @@ use crate::canvas::{
     board_to_machine, render_table_canvas, CanvasAction, CanvasRenderContext, TableViewport,
 };
 use crate::theme::{
-    stroke, ACCENT_CYAN, ACCENT_EMERALD, BG_PANEL, BORDER_SUBTLE, COPPER_GOLD, TEXT_MUTED,
+    stroke, ACCENT_CYAN, ACCENT_EMERALD, BG_PANEL, BORDER_SUBTLE, COPPER_GOLD, RETICLE_RED,
+    TEXT_MUTED,
 };
-use egui::{CornerRadius, RichText, Ui};
+use egui::{Color32, CornerRadius, RichText, Ui};
 use egui_extras::{Column, TableBuilder};
 use fastpnp_engine::{Command, Engine, JobState, Package, Part, StripFeeder};
 use fastpnp_hal::{list_serial_ports, Actuator, MotionController, SimulatedController};
@@ -96,12 +97,18 @@ pub struct WorkspaceTabsState {
     pub new_pkg_w: f64,
     /// Draft height (mm) for adding a new Package.
     pub new_pkg_h: f64,
+    /// Draft thickness (mm) for adding a new Package.
+    pub new_pkg_thickness: f64,
     /// Draft ID for adding a new Part.
     pub new_part_id: String,
     /// Draft value for adding a new Part.
     pub new_part_val: String,
     /// Draft package reference for adding a new Part.
     pub new_part_pkg: String,
+    /// Draft nominal height (mm) for adding a new Part.
+    pub new_part_height: f64,
+    /// Most recent `EngineError` or validation message shown in library editors.
+    pub library_error: Option<String>,
     /// Draft ID for adding a new StripFeeder.
     pub new_feeder_id: String,
     /// Draft part reference for adding a new StripFeeder.
@@ -121,9 +128,12 @@ impl Default for WorkspaceTabsState {
             new_pkg_id: "C_0805".to_string(),
             new_pkg_w: 2.0,
             new_pkg_h: 1.25,
+            new_pkg_thickness: 0.55,
             new_part_id: "C_0805::10uF".to_string(),
             new_part_val: "10uF".to_string(),
             new_part_pkg: "R_0603".to_string(),
+            new_part_height: 0.55,
+            library_error: None,
             new_feeder_id: "F5".to_string(),
             new_feeder_part: "R_0603::10k".to_string(),
             new_feeder_pitch: 4.0,
@@ -535,12 +545,38 @@ fn render_boards_tab(
     }
 }
 
+fn render_library_error_banner(ui: &mut Ui, err_slot: &mut Option<String>) {
+    let Some(msg) = err_slot.clone() else {
+        return;
+    };
+    egui::Frame::NONE
+        .fill(Color32::from_rgba_unmultiplied(127, 29, 29, 90))
+        .stroke(stroke(1.0_f32, RETICLE_RED))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("Error: {msg}")).color(Color32::from_rgb(254, 202, 202)),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Dismiss").clicked() {
+                        *err_slot = None;
+                    }
+                });
+            });
+        });
+    ui.add_space(4.0);
+}
+
 fn render_packages_tab(
     ui: &mut Ui,
     tabs: &mut WorkspaceTabsState,
     engine: &mut Engine,
     logs: &mut Vec<String>,
 ) {
+    render_library_error_banner(ui, &mut tabs.library_error);
+
     ui.horizontal(|ui| {
         ui.label("ID:");
         ui.add(egui::TextEdit::singleline(&mut tabs.new_pkg_id).desired_width(95.0));
@@ -556,23 +592,37 @@ fn render_packages_tab(
                 .speed(0.1)
                 .range(0.1..=50.0),
         );
+        ui.label("T (mm):");
+        ui.add(
+            egui::DragValue::new(&mut tabs.new_pkg_thickness)
+                .speed(0.05)
+                .range(0.05..=25.0),
+        );
         if ui.button("+ Add Package").clicked() {
             let pkg = Package {
                 id: tabs.new_pkg_id.trim().to_string(),
                 width_mm: Mm(tabs.new_pkg_w),
                 height_mm: Mm(tabs.new_pkg_h),
-                thickness_mm: Mm(0.55),
+                thickness_mm: Mm(tabs.new_pkg_thickness),
                 pick_vacuum_level: 0.65,
             };
             match engine.execute(Command::AddPackage(pkg)) {
-                Ok(()) => logs.push(format!("Added package '{}'", tabs.new_pkg_id)),
-                Err(e) => logs.push(format!("AddPackage error: {e}")),
+                Ok(()) => {
+                    tabs.library_error = None;
+                    logs.push(format!("Added package '{}'", tabs.new_pkg_id));
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    tabs.library_error = Some(msg.clone());
+                    logs.push(format!("AddPackage error: {msg}"));
+                }
             }
         }
     });
     ui.separator();
 
     let packages = engine.project().packages.clone();
+    let mut updated_pkg: Option<Package> = None;
     let mut remove_id = None;
     TableBuilder::new(ui)
         .striped(true)
@@ -580,9 +630,17 @@ fn render_packages_tab(
         .column(Column::initial(95.0))
         .column(Column::initial(95.0))
         .column(Column::initial(95.0))
+        .column(Column::initial(85.0))
         .column(Column::remainder())
         .header(22.0, |mut h| {
-            for title in ["Package ID", "Width (mm)", "Height (mm)", "Thickness", ""] {
+            for title in [
+                "Package ID",
+                "Width (mm)",
+                "Height (mm)",
+                "Thickness",
+                "Vacuum",
+                "",
+            ] {
                 h.col(|ui| {
                     ui.strong(title);
                 });
@@ -590,19 +648,51 @@ fn render_packages_tab(
         })
         .body(|mut body| {
             for pkg in packages {
-                body.row(22.0, |mut row| {
+                body.row(24.0, |mut row| {
                     row.col(|ui| {
                         ui.monospace(&pkg.id);
                     });
+                    let mut edited = pkg.clone();
+                    let mut changed = false;
                     row.col(|ui| {
-                        ui.monospace(format!("{:.2}", pkg.width_mm.0));
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut edited.width_mm.0)
+                                    .speed(0.05)
+                                    .range(0.1..=100.0),
+                            )
+                            .changed();
                     });
                     row.col(|ui| {
-                        ui.monospace(format!("{:.2}", pkg.height_mm.0));
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut edited.height_mm.0)
+                                    .speed(0.05)
+                                    .range(0.1..=100.0),
+                            )
+                            .changed();
                     });
                     row.col(|ui| {
-                        ui.monospace(format!("{:.2}", pkg.thickness_mm.0));
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut edited.thickness_mm.0)
+                                    .speed(0.05)
+                                    .range(0.05..=25.0),
+                            )
+                            .changed();
                     });
+                    row.col(|ui| {
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut edited.pick_vacuum_level)
+                                    .speed(0.02)
+                                    .range(0.0..=1.0),
+                            )
+                            .changed();
+                    });
+                    if changed {
+                        updated_pkg = Some(edited);
+                    }
                     row.col(|ui| {
                         if ui.small_button("Delete").clicked() {
                             remove_id = Some(pkg.id.clone());
@@ -612,10 +702,24 @@ fn render_packages_tab(
             }
         });
 
+    if let Some(pkg) = updated_pkg {
+        let id = pkg.id.clone();
+        match engine.execute(Command::UpdatePackage(pkg)) {
+            Ok(()) => tabs.library_error = None,
+            Err(e) => {
+                let msg = e.to_string();
+                tabs.library_error = Some(msg.clone());
+                logs.push(format!("UpdatePackage '{id}' error: {msg}"));
+            }
+        }
+    }
     if let Some(id) = remove_id {
         if let Err(e) = engine.execute(Command::RemovePackage { id: id.clone() }) {
-            logs.push(format!("Cannot remove package '{id}': {e}"));
+            let msg = e.to_string();
+            tabs.library_error = Some(msg.clone());
+            logs.push(format!("Cannot remove package '{id}': {msg}"));
         } else {
+            tabs.library_error = None;
             logs.push(format!("Removed package '{id}'"));
         }
     }
@@ -627,38 +731,73 @@ fn render_parts_tab(
     engine: &mut Engine,
     logs: &mut Vec<String>,
 ) {
+    render_library_error_banner(ui, &mut tabs.library_error);
+
+    let package_ids: Vec<String> = engine
+        .project()
+        .packages
+        .iter()
+        .map(|p| p.id.clone())
+        .collect();
+
     ui.horizontal(|ui| {
         ui.label("Part ID:");
         ui.add(egui::TextEdit::singleline(&mut tabs.new_part_id).desired_width(120.0));
         ui.label("Value:");
         ui.add(egui::TextEdit::singleline(&mut tabs.new_part_val).desired_width(80.0));
         ui.label("Package:");
-        ui.add(egui::TextEdit::singleline(&mut tabs.new_part_pkg).desired_width(90.0));
+        if package_ids.is_empty() {
+            ui.add(egui::TextEdit::singleline(&mut tabs.new_part_pkg).desired_width(90.0));
+        } else {
+            egui::ComboBox::from_id_salt("new_part_pkg_combo")
+                .selected_text(&tabs.new_part_pkg)
+                .width(105.0)
+                .show_ui(ui, |ui| {
+                    for pid in &package_ids {
+                        ui.selectable_value(&mut tabs.new_part_pkg, pid.clone(), pid);
+                    }
+                });
+        }
+        ui.label("H (mm):");
+        ui.add(
+            egui::DragValue::new(&mut tabs.new_part_height)
+                .speed(0.05)
+                .range(0.05..=25.0),
+        );
         if ui.button("+ Add Part").clicked() {
             let part = Part {
                 id: tabs.new_part_id.trim().to_string(),
                 value: tabs.new_part_val.trim().to_string(),
                 package_id: tabs.new_part_pkg.trim().to_string(),
-                height_mm: Mm(0.55),
+                height_mm: Mm(tabs.new_part_height),
             };
             match engine.execute(Command::AddPart(part)) {
-                Ok(()) => logs.push(format!("Added part '{}'", tabs.new_part_id)),
-                Err(e) => logs.push(format!("AddPart error: {e}")),
+                Ok(()) => {
+                    tabs.library_error = None;
+                    logs.push(format!("Added part '{}'", tabs.new_part_id));
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    tabs.library_error = Some(msg.clone());
+                    logs.push(format!("AddPart error: {msg}"));
+                }
             }
         }
     });
     ui.separator();
 
     let parts = engine.project().parts.clone();
+    let mut updated_part: Option<Part> = None;
     let mut remove_id = None;
     TableBuilder::new(ui)
         .striped(true)
-        .column(Column::initial(160.0))
+        .column(Column::initial(155.0))
         .column(Column::initial(110.0))
-        .column(Column::initial(120.0))
+        .column(Column::initial(130.0))
+        .column(Column::initial(85.0))
         .column(Column::remainder())
         .header(22.0, |mut h| {
-            for title in ["Part ID", "Value", "Package ID", ""] {
+            for title in ["Part ID", "Value", "Package ID", "Height (mm)", ""] {
                 h.col(|ui| {
                     ui.strong(title);
                 });
@@ -666,16 +805,45 @@ fn render_parts_tab(
         })
         .body(|mut body| {
             for part in parts {
-                body.row(22.0, |mut row| {
+                body.row(24.0, |mut row| {
                     row.col(|ui| {
                         ui.monospace(&part.id);
                     });
+                    let mut edited = part.clone();
+                    let mut changed = false;
                     row.col(|ui| {
-                        ui.label(&part.value);
+                        changed |= ui
+                            .add(egui::TextEdit::singleline(&mut edited.value).desired_width(95.0))
+                            .changed();
                     });
                     row.col(|ui| {
-                        ui.monospace(&part.package_id);
+                        let combo_id = format!("part_pkg_combo_{}", part.id);
+                        egui::ComboBox::from_id_salt(combo_id)
+                            .selected_text(&edited.package_id)
+                            .width(115.0)
+                            .show_ui(ui, |ui| {
+                                for pid in &package_ids {
+                                    if ui
+                                        .selectable_value(&mut edited.package_id, pid.clone(), pid)
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                }
+                            });
                     });
+                    row.col(|ui| {
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut edited.height_mm.0)
+                                    .speed(0.05)
+                                    .range(0.05..=25.0),
+                            )
+                            .changed();
+                    });
+                    if changed {
+                        updated_part = Some(edited);
+                    }
                     row.col(|ui| {
                         if ui.small_button("Delete").clicked() {
                             remove_id = Some(part.id.clone());
@@ -685,10 +853,24 @@ fn render_parts_tab(
             }
         });
 
+    if let Some(part) = updated_part {
+        let id = part.id.clone();
+        match engine.execute(Command::UpdatePart(part)) {
+            Ok(()) => tabs.library_error = None,
+            Err(e) => {
+                let msg = e.to_string();
+                tabs.library_error = Some(msg.clone());
+                logs.push(format!("UpdatePart '{id}' error: {msg}"));
+            }
+        }
+    }
     if let Some(id) = remove_id {
         if let Err(e) = engine.execute(Command::RemovePart { id: id.clone() }) {
-            logs.push(format!("Cannot remove part '{id}': {e}"));
+            let msg = e.to_string();
+            tabs.library_error = Some(msg.clone());
+            logs.push(format!("Cannot remove part '{id}': {msg}"));
         } else {
+            tabs.library_error = None;
             logs.push(format!("Removed part '{id}'"));
         }
     }
