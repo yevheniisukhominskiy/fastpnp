@@ -2,10 +2,80 @@
 //!
 //! Compatible with Smoothieware, Marlin, and Klipper controllers.
 
-use crate::{Actuator, ActuatorTimingConfig, HalError, MotionController};
+use crate::{
+    clamp_brightness, Actuator, ActuatorTimingConfig, CameraChannel, HalError, Light,
+    MotionController,
+};
 use fastpnp_units::{Deg, Location, Mm};
 use std::io::{BufRead, BufReader, Write};
 use std::time::Duration;
+
+/// Supported G-code ring-light control protocols.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GcodeLightProtocol {
+    /// PWM fan output (`M106 P{index} S{pwm}` on, `M107 P{index}` off).
+    M106Fan {
+        /// Fan / PWM output index (`P` parameter).
+        index: u8,
+    },
+    /// NeoPixel / RGBW LED strip (`M150 R{pwm} U{pwm} B{pwm} P{pwm} S{strip_index}`).
+    M150Led {
+        /// LED strip index (`S` parameter).
+        strip_index: u8,
+    },
+}
+
+/// Per-channel G-code illumination configuration and brightness limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GcodeLightChannelConfig {
+    /// G-code protocol used to drive this illumination channel.
+    pub protocol: GcodeLightProtocol,
+    /// Maximum allowed PWM brightness (`0..=255`).
+    pub max_brightness: u8,
+}
+
+impl Default for GcodeLightChannelConfig {
+    fn default() -> Self {
+        Self {
+            protocol: GcodeLightProtocol::M106Fan { index: 1 },
+            max_brightness: 255,
+        }
+    }
+}
+
+impl GcodeLightChannelConfig {
+    /// Default configuration for the upward-looking bottom camera ring light (`M150` strip 0).
+    pub fn default_bottom() -> Self {
+        Self {
+            protocol: GcodeLightProtocol::M150Led { strip_index: 0 },
+            max_brightness: 255,
+        }
+    }
+}
+
+/// Format a G-code light command for `cfg`, clamping `brightness` to `cfg.max_brightness`.
+pub fn format_light_command(
+    cfg: &GcodeLightChannelConfig,
+    enabled: bool,
+    brightness: u8,
+) -> String {
+    let clamped = clamp_brightness(brightness, cfg.max_brightness);
+    let effective_pwm = if enabled { clamped } else { 0 };
+    match cfg.protocol {
+        GcodeLightProtocol::M106Fan { index } => {
+            if effective_pwm > 0 {
+                format!("M106 P{index} S{effective_pwm}")
+            } else {
+                format!("M107 P{index}")
+            }
+        }
+        GcodeLightProtocol::M150Led { strip_index } => {
+            format!(
+                "M150 R{effective_pwm} U{effective_pwm} B{effective_pwm} P{effective_pwm} S{strip_index}"
+            )
+        }
+    }
+}
 
 /// Configuration for a [`GcodeController`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +92,10 @@ pub struct GcodeConfig {
     pub vacuum_off_cmd: String,
     /// Pick and place vacuum dwell timings.
     pub actuator_timing: ActuatorTimingConfig,
+    /// G-code illumination configuration for the downward-looking top camera.
+    pub top_light: GcodeLightChannelConfig,
+    /// G-code illumination configuration for the upward-looking bottom camera.
+    pub bottom_light: GcodeLightChannelConfig,
 }
 
 impl Default for GcodeConfig {
@@ -33,6 +107,8 @@ impl Default for GcodeConfig {
             vacuum_on_cmd: "M106 S255".to_string(),
             vacuum_off_cmd: "M107".to_string(),
             actuator_timing: ActuatorTimingConfig::default(),
+            top_light: GcodeLightChannelConfig::default(),
+            bottom_light: GcodeLightChannelConfig::default_bottom(),
         }
     }
 }
@@ -245,6 +321,8 @@ pub struct GcodeController<T: GcodeTransport> {
     homed: bool,
     pos: Location,
     vacuum_active: bool,
+    top_light_state: (bool, u8),
+    bottom_light_state: (bool, u8),
 }
 
 impl GcodeController<SerialGcodeTransport> {
@@ -264,6 +342,8 @@ impl<T: GcodeTransport> GcodeController<T> {
             homed: false,
             pos: Location::default(),
             vacuum_active: false,
+            top_light_state: (false, 0),
+            bottom_light_state: (false, 0),
         }
     }
 
@@ -388,6 +468,54 @@ impl<T: GcodeTransport> Actuator for GcodeController<T> {
 
     fn set_timing_config(&mut self, cfg: ActuatorTimingConfig) {
         self.config.actuator_timing = cfg;
+    }
+}
+
+impl<T: GcodeTransport> Light for GcodeController<T> {
+    fn set_brightness(&mut self, channel: CameraChannel, brightness: u8) -> Result<(), HalError> {
+        let cfg = match channel {
+            CameraChannel::Top => self.config.top_light,
+            CameraChannel::Bottom => self.config.bottom_light,
+        };
+        let clamped = clamp_brightness(brightness, cfg.max_brightness);
+        let enabled = self.is_enabled(channel);
+        if enabled {
+            let cmd = format_light_command(&cfg, true, clamped);
+            let _ = self.send_command(&cmd)?;
+        }
+        match channel {
+            CameraChannel::Top => self.top_light_state.1 = clamped,
+            CameraChannel::Bottom => self.bottom_light_state.1 = clamped,
+        }
+        Ok(())
+    }
+
+    fn brightness(&self, channel: CameraChannel) -> u8 {
+        match channel {
+            CameraChannel::Top => self.top_light_state.1,
+            CameraChannel::Bottom => self.bottom_light_state.1,
+        }
+    }
+
+    fn set_enabled(&mut self, channel: CameraChannel, enabled: bool) -> Result<(), HalError> {
+        let (cfg, cur_brightness) = match channel {
+            CameraChannel::Top => (self.config.top_light, self.top_light_state.1),
+            CameraChannel::Bottom => (self.config.bottom_light, self.bottom_light_state.1),
+        };
+        let cmd = format_light_command(&cfg, enabled, cur_brightness);
+        let _ = self.send_command(&cmd)?;
+        match channel {
+            CameraChannel::Top => self.top_light_state.0 = enabled,
+            CameraChannel::Bottom => self.bottom_light_state.0 = enabled,
+        }
+        Ok(())
+    }
+
+    fn is_enabled(&self, channel: CameraChannel) -> bool {
+        match channel {
+            CameraChannel::Top => self.top_light_state.0,
+            CameraChannel::Bottom => self.bottom_light_state.0,
+        }
     }
 }
 
@@ -574,5 +702,55 @@ mod tests {
         assert_eq!(parse_m114_position("X:abc Y:2.0 Z:0.0", 'C'), None);
         assert_eq!(parse_m114_position("X:1.0 Y:2.0", 'C'), None);
         assert_eq!(parse_m114_position("X:1.0 Y:2.0 Z:0.0 C:NaN", 'C'), None);
+    }
+
+    #[test]
+    fn gcode_light_channels_clamp_brightness_and_emit_m106_m150() -> Result<(), HalError> {
+        let mock = MockTransport::with_responses(&["ok", "ok", "ok", "ok", "ok"]);
+        let cfg = GcodeConfig {
+            top_light: GcodeLightChannelConfig {
+                protocol: GcodeLightProtocol::M106Fan { index: 2 },
+                max_brightness: 180,
+            },
+            bottom_light: GcodeLightChannelConfig {
+                protocol: GcodeLightProtocol::M150Led { strip_index: 1 },
+                max_brightness: 200,
+            },
+            ..GcodeConfig::default()
+        };
+        let mut ctrl = GcodeController::new(mock, cfg);
+
+        // Brightness 250 is clamped to max_brightness (180); disabled channel emits no command yet
+        ctrl.set_brightness(CameraChannel::Top, 250)?;
+        assert_eq!(ctrl.brightness(CameraChannel::Top), 180);
+        assert!(!ctrl.is_enabled(CameraChannel::Top));
+        assert!(ctrl.transport.sent.is_empty());
+
+        // Enabling Top emits M106 P2 S180; updating brightness while enabled emits M106 P2 S100
+        ctrl.set_enabled(CameraChannel::Top, true)?;
+        assert!(ctrl.is_enabled(CameraChannel::Top));
+        ctrl.set_brightness(CameraChannel::Top, 100)?;
+
+        // Disabling Top emits M107 P2 while retaining brightness = 100
+        ctrl.set_enabled(CameraChannel::Top, false)?;
+        assert_eq!(ctrl.brightness(CameraChannel::Top), 100);
+
+        // Bottom M150 LED channel clamps 240 -> 200 and emits M150
+        ctrl.set_brightness(CameraChannel::Bottom, 240)?;
+        assert_eq!(ctrl.brightness(CameraChannel::Bottom), 200);
+        ctrl.set_enabled(CameraChannel::Bottom, true)?;
+        ctrl.set_enabled(CameraChannel::Bottom, false)?;
+
+        assert_eq!(
+            ctrl.transport.sent,
+            vec![
+                "M106 P2 S180",
+                "M106 P2 S100",
+                "M107 P2",
+                "M150 R200 U200 B200 P200 S1",
+                "M150 R0 U0 B0 P0 S1",
+            ]
+        );
+        Ok(())
     }
 }

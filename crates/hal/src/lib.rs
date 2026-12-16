@@ -7,10 +7,11 @@
 pub mod camera;
 pub mod gcode;
 
-pub use camera::{Camera, CameraChannel, Frame, Light, SimulatedCamera};
+pub use camera::{clamp_brightness, Camera, CameraChannel, Frame, Light, SimulatedCamera};
 pub use gcode::{
-    discover_serial_ports, format_move_command, list_serial_ports, parse_gcode_response_line,
-    parse_m114_position, GcodeConfig, GcodeController, GcodeResponseLine, GcodeTransport,
+    discover_serial_ports, format_light_command, format_move_command, list_serial_ports,
+    parse_gcode_response_line, parse_m114_position, GcodeConfig, GcodeController,
+    GcodeLightChannelConfig, GcodeLightProtocol, GcodeResponseLine, GcodeTransport,
     SerialGcodeTransport, SerialPortSummary,
 };
 
@@ -153,7 +154,7 @@ impl MotionSegment {
 }
 
 /// In-memory simulated machine with smooth time-based motion interpolation and vacuum state.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SimulatedController {
     homed: bool,
     pos: Location,
@@ -163,7 +164,27 @@ pub struct SimulatedController {
     actuator_timing: ActuatorTimingConfig,
     top_light: (bool, u8),
     bottom_light: (bool, u8),
+    top_light_max: u8,
+    bottom_light_max: u8,
     last_wall_instant: Option<Instant>,
+}
+
+impl Default for SimulatedController {
+    fn default() -> Self {
+        Self {
+            homed: false,
+            pos: Location::default(),
+            active_motion: None,
+            dwell_remaining_s: 0.0,
+            vacuum_active: false,
+            actuator_timing: ActuatorTimingConfig::default(),
+            top_light: (false, 0),
+            bottom_light: (false, 0),
+            top_light_max: 255,
+            bottom_light_max: 255,
+            last_wall_instant: None,
+        }
+    }
 }
 
 impl SimulatedController {
@@ -209,6 +230,28 @@ impl SimulatedController {
             .active_motion
             .map_or(0.0, |seg| (seg.duration_s - seg.elapsed_s).max(0.0));
         Duration::from_secs_f64(motion_rem + self.dwell_remaining_s.max(0.0))
+    }
+
+    /// Configure a maximum PWM brightness limit for `channel` and clamp any current brightness.
+    pub fn set_max_brightness(&mut self, channel: CameraChannel, max_brightness: u8) {
+        match channel {
+            CameraChannel::Top => {
+                self.top_light_max = max_brightness;
+                self.top_light.1 = clamp_brightness(self.top_light.1, max_brightness);
+            }
+            CameraChannel::Bottom => {
+                self.bottom_light_max = max_brightness;
+                self.bottom_light.1 = clamp_brightness(self.bottom_light.1, max_brightness);
+            }
+        }
+    }
+
+    /// Return the configured maximum PWM brightness limit for `channel`.
+    pub fn max_brightness(&self, channel: CameraChannel) -> u8 {
+        match channel {
+            CameraChannel::Top => self.top_light_max,
+            CameraChannel::Bottom => self.bottom_light_max,
+        }
     }
 
     /// Advance simulation time deterministically by `dt`.
@@ -340,8 +383,12 @@ impl Actuator for SimulatedController {
 impl Light for SimulatedController {
     fn set_brightness(&mut self, channel: CameraChannel, brightness: u8) -> Result<(), HalError> {
         match channel {
-            CameraChannel::Top => self.top_light.1 = brightness,
-            CameraChannel::Bottom => self.bottom_light.1 = brightness,
+            CameraChannel::Top => {
+                self.top_light.1 = clamp_brightness(brightness, self.top_light_max);
+            }
+            CameraChannel::Bottom => {
+                self.bottom_light.1 = clamp_brightness(brightness, self.bottom_light_max);
+            }
         }
         Ok(())
     }
@@ -489,13 +536,14 @@ mod tests {
         sim.tick(Duration::from_millis(75));
         assert!(!sim.is_dwelling());
 
-        // Independent top and bottom ring-light state
-        sim.set_brightness(CameraChannel::Top, 200)?;
+        // Independent top and bottom ring-light state with brightness clamping
+        sim.set_max_brightness(CameraChannel::Top, 180);
+        sim.set_brightness(CameraChannel::Top, 250)?;
         sim.set_enabled(CameraChannel::Top, true)?;
         sim.set_brightness(CameraChannel::Bottom, 120)?;
         assert!(sim.is_enabled(CameraChannel::Top));
         assert!(!sim.is_enabled(CameraChannel::Bottom));
-        assert_eq!(sim.brightness(CameraChannel::Top), 200);
+        assert_eq!(sim.brightness(CameraChannel::Top), 180);
         assert_eq!(sim.brightness(CameraChannel::Bottom), 120);
         Ok(())
     }
