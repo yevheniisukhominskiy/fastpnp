@@ -81,6 +81,8 @@ pub enum WorkspaceCommand {
     LoadDemoProject,
     /// Smoothly move the head to a specific XY location at Safe Z.
     FlyHeadTo { x_mm: f64, y_mm: f64, label: String },
+    /// Move the nozzle to a feeder's active pocket and perform a test pick cycle.
+    TestPickFeeder { feeder_id: String },
 }
 
 /// Persistent UI form and filter state for the right-hand workspace tabs.
@@ -115,6 +117,8 @@ pub struct WorkspaceTabsState {
     pub new_feeder_part: String,
     /// Draft pitch (mm) for adding a new StripFeeder.
     pub new_feeder_pitch: f64,
+    /// Draft tape advance direction (deg) for adding a new StripFeeder.
+    pub new_feeder_dir: f64,
     /// Cached serial ports discovered on the system.
     pub detected_ports: Vec<String>,
 }
@@ -137,6 +141,7 @@ impl Default for WorkspaceTabsState {
             new_feeder_id: "F5".to_string(),
             new_feeder_part: "R_0603::10k".to_string(),
             new_feeder_pitch: 4.0,
+            new_feeder_dir: 90.0,
             detected_ports: list_serial_ports().unwrap_or_default(),
         }
     }
@@ -172,15 +177,6 @@ pub fn render_workspace_tabs(
     });
     ui.separator();
 
-    let canvas_ctx = CanvasRenderContext {
-        project: engine.project(),
-        head_pos: controller.position(),
-        target_pos: controller.target_position(),
-        is_moving: controller.is_moving(),
-        vacuum_active: controller.is_vacuum_active(),
-        placed_count,
-    };
-
     match tabs.active_tab {
         WorkspaceTab::Job => {
             out_cmd = render_job_tab(
@@ -188,12 +184,20 @@ pub fn render_workspace_tabs(
                 tabs,
                 viewport,
                 engine,
-                &canvas_ctx,
+                controller,
                 placed_count,
                 auto_job_active,
             );
         }
         WorkspaceTab::Table2D => {
+            let canvas_ctx = CanvasRenderContext {
+                project: engine.project(),
+                head_pos: controller.position(),
+                target_pos: controller.target_position(),
+                is_moving: controller.is_moving(),
+                vacuum_active: controller.is_vacuum_active(),
+                placed_count,
+            };
             if let Some(CanvasAction::FlyHeadTo { x_mm, y_mm, label }) =
                 render_table_canvas(ui, viewport, &canvas_ctx)
             {
@@ -214,12 +218,38 @@ pub fn render_workspace_tabs(
     out_cmd
 }
 
+/// Capture the first pocket XY of `feeder_id` from the current top-camera head position,
+/// applying `head_config.nozzle_to_camera_offset` so the nozzle lands on the viewed feature.
+pub fn capture_feeder_start_from_camera(
+    engine: &mut Engine,
+    feeder_id: &str,
+    camera_aligned_head_pos: Location,
+) -> Result<Location, fastpnp_engine::EngineError> {
+    let mut feeder = engine
+        .project()
+        .feeders
+        .iter()
+        .find(|f| f.id == feeder_id)
+        .cloned()
+        .ok_or_else(|| fastpnp_engine::EngineError::FeederNotFound(feeder_id.to_string()))?;
+
+    let nozzle_loc = engine
+        .project()
+        .head_config
+        .camera_to_nozzle(camera_aligned_head_pos);
+    feeder.start_pos.x = nozzle_loc.x;
+    feeder.start_pos.y = nozzle_loc.y;
+    let updated_start = feeder.start_pos;
+    engine.execute(Command::UpdateFeeder(feeder))?;
+    Ok(updated_start)
+}
+
 fn render_job_tab(
     ui: &mut Ui,
     tabs: &mut WorkspaceTabsState,
     viewport: &mut TableViewport,
-    engine: &Engine,
-    canvas_ctx: &CanvasRenderContext<'_>,
+    engine: &mut Engine,
+    controller: &SimulatedController,
     placed_count: usize,
     auto_job_active: bool,
 ) -> Option<WorkspaceCommand> {
@@ -302,8 +332,16 @@ fn render_job_tab(
     // Top Split: Either 2D Digital Twin Table OR Boards summary table (like OpenPnP)
     ui.allocate_ui(egui::vec2(ui.available_width(), top_h), |ui| {
         if tabs.show_2d_split_in_job {
+            let canvas_ctx = CanvasRenderContext {
+                project: engine.project(),
+                head_pos: controller.position(),
+                target_pos: controller.target_position(),
+                is_moving: controller.is_moving(),
+                vacuum_active: controller.is_vacuum_active(),
+                placed_count,
+            };
             if let Some(CanvasAction::FlyHeadTo { x_mm, y_mm, label }) =
-                render_table_canvas(ui, viewport, canvas_ctx)
+                render_table_canvas(ui, viewport, &canvas_ctx)
             {
                 cmd = Some(WorkspaceCommand::FlyHeadTo { x_mm, y_mm, label });
             }
@@ -372,8 +410,8 @@ fn render_job_tab(
     });
 
     let query = tabs.placement_search.trim().to_ascii_lowercase();
-    let project = engine.project();
-    let filtered: Vec<(usize, &fastpnp_engine::Placement)> = project
+    let project = engine.project().clone();
+    let filtered: Vec<(usize, fastpnp_engine::Placement)> = project
         .board
         .placements
         .iter()
@@ -383,24 +421,28 @@ fn render_job_tab(
                 || p.designator.to_ascii_lowercase().contains(&query)
                 || p.package.to_ascii_lowercase().contains(&query)
         })
+        .map(|(i, p)| (i, p.clone()))
         .collect();
+
+    let mut toggle_enabled: Option<(String, bool)> = None;
 
     TableBuilder::new(ui)
         .striped(true)
         .resizable(true)
         .vscroll(true)
         .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+        .column(Column::initial(36.0))
         .column(Column::initial(64.0))
-        .column(Column::initial(110.0))
-        .column(Column::initial(82.0))
-        .column(Column::initial(82.0))
-        .column(Column::initial(72.0))
-        .column(Column::initial(110.0))
-        .column(Column::initial(95.0))
+        .column(Column::initial(105.0))
+        .column(Column::initial(78.0))
+        .column(Column::initial(78.0))
+        .column(Column::initial(68.0))
+        .column(Column::initial(105.0))
+        .column(Column::initial(90.0))
         .column(Column::remainder())
         .header(22.0, |mut header| {
             for col_name in [
-                "ID (Ref)", "Package", "Board X", "Board Y", "Rot (°)", "Feeder", "Status",
+                "On", "ID (Ref)", "Package", "Board X", "Board Y", "Rot (°)", "Feeder", "Status",
                 "Action",
             ] {
                 header.col(|ui| {
@@ -409,7 +451,7 @@ fn render_job_tab(
             }
         })
         .body(|mut body| {
-            for (orig_idx, placement) in filtered {
+            for (orig_idx, placement) in &filtered {
                 let feeder_id = project
                     .feeders
                     .iter()
@@ -421,11 +463,17 @@ fn render_job_tab(
                                 .any(|pt| pt.id == f.part_id && pt.package_id == placement.package)
                     })
                     .map(|f| f.id.as_str());
-                let is_placed = orig_idx < placed_count;
+                let is_placed = *orig_idx < placed_count;
                 let is_selected =
                     viewport.selected_designator.as_deref() == Some(placement.designator.as_str());
 
                 body.row(22.0, |mut row| {
+                    row.col(|ui| {
+                        let mut en = placement.enabled;
+                        if ui.checkbox(&mut en, "").changed() {
+                            toggle_enabled = Some((placement.designator.clone(), en));
+                        }
+                    });
                     row.col(|ui| {
                         let lbl = RichText::new(&placement.designator).monospace();
                         if ui.selectable_label(is_selected, lbl).clicked() {
@@ -453,7 +501,9 @@ fn render_job_tab(
                         }
                     });
                     row.col(|ui| {
-                        if is_placed {
+                        if !placement.enabled {
+                            ui.label(RichText::new("Skipped").color(TEXT_MUTED));
+                        } else if is_placed {
                             ui.label(RichText::new("Placed").color(ACCENT_EMERALD));
                         } else {
                             ui.label(RichText::new("Pending").color(TEXT_MUTED));
@@ -477,6 +527,13 @@ fn render_job_tab(
                 });
             }
         });
+
+    if let Some((designator, enabled)) = toggle_enabled {
+        let _ = engine.execute(Command::SetPlacementEnabled {
+            designator,
+            enabled,
+        });
+    }
 
     cmd
 }
@@ -886,41 +943,105 @@ fn render_feeders_tab(
     let mut out_cmd = None;
     let head = controller.position();
 
+    render_library_error_banner(ui, &mut tabs.library_error);
+
+    let mut head_cfg = engine.project().head_config;
+    let mut head_cfg_changed = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Camera -> Nozzle Offset:").strong());
+        ui.label("dX (mm):");
+        head_cfg_changed |= ui
+            .add(
+                egui::DragValue::new(&mut head_cfg.nozzle_to_camera_offset.x.0)
+                    .speed(0.1)
+                    .range(-100.0..=100.0),
+            )
+            .changed();
+        ui.label("dY (mm):");
+        head_cfg_changed |= ui
+            .add(
+                egui::DragValue::new(&mut head_cfg.nozzle_to_camera_offset.y.0)
+                    .speed(0.1)
+                    .range(-100.0..=100.0),
+            )
+            .changed();
+        ui.label(
+            RichText::new("Applied automatically on 'Capture from Camera'")
+                .small()
+                .color(TEXT_MUTED),
+        );
+    });
+    if head_cfg_changed {
+        let _ = engine.execute(Command::SetHeadConfig(head_cfg));
+    }
+
+    let part_ids: Vec<String> = engine
+        .project()
+        .parts
+        .iter()
+        .map(|p| p.id.clone())
+        .collect();
+
     ui.horizontal(|ui| {
         ui.label("Feeder ID:");
-        ui.add(egui::TextEdit::singleline(&mut tabs.new_feeder_id).desired_width(60.0));
-        ui.label("Part ID:");
-        ui.add(egui::TextEdit::singleline(&mut tabs.new_feeder_part).desired_width(130.0));
-        ui.label("Pitch (mm):");
+        ui.add(egui::TextEdit::singleline(&mut tabs.new_feeder_id).desired_width(55.0));
+        ui.label("Part:");
+        if part_ids.is_empty() {
+            ui.add(egui::TextEdit::singleline(&mut tabs.new_feeder_part).desired_width(120.0));
+        } else {
+            egui::ComboBox::from_id_salt("new_feeder_part_combo")
+                .selected_text(&tabs.new_feeder_part)
+                .width(130.0)
+                .show_ui(ui, |ui| {
+                    for pid in &part_ids {
+                        ui.selectable_value(&mut tabs.new_feeder_part, pid.clone(), pid);
+                    }
+                });
+        }
+        ui.label("Pitch:");
         ui.add(
             egui::DragValue::new(&mut tabs.new_feeder_pitch)
                 .speed(0.5)
-                .range(2.0..=24.0),
+                .range(1.0..=32.0),
+        );
+        ui.label("Dir°:");
+        ui.add(
+            egui::DragValue::new(&mut tabs.new_feeder_dir)
+                .speed(5.0)
+                .range(-180.0..=360.0),
         );
         if ui
-            .button("+ Add Strip Feeder @ Head XY")
-            .on_hover_text("Create a strip feeder starting at the current head XY position")
+            .button("+ Add Feeder (Capture from Camera)")
+            .on_hover_text("Create a strip feeder using current head XY + nozzle_to_camera_offset")
             .clicked()
         {
+            let nozzle_start = head_cfg.camera_to_nozzle(Location {
+                x: head.x,
+                y: head.y,
+                z: Mm(-1.5),
+                rotation: Deg(0.0),
+            });
             let feeder = StripFeeder {
                 id: tabs.new_feeder_id.trim().to_string(),
                 part_id: tabs.new_feeder_part.trim().to_string(),
-                start_pos: Location {
-                    x: head.x,
-                    y: head.y,
-                    z: Mm(-1.5),
-                    rotation: Deg(0.0),
-                },
+                start_pos: nozzle_start,
                 pitch_mm: Mm(tabs.new_feeder_pitch),
-                direction_deg: Deg(90.0),
+                direction_deg: Deg(tabs.new_feeder_dir),
                 current_index: 0,
             };
             match engine.execute(Command::AddFeeder(feeder)) {
-                Ok(()) => logs.push(format!(
-                    "Added feeder '{}' at X:{:.2} Y:{:.2}",
-                    tabs.new_feeder_id, head.x.0, head.y.0
-                )),
-                Err(e) => logs.push(format!("AddFeeder error: {e}")),
+                Ok(()) => {
+                    tabs.library_error = None;
+                    logs.push(format!(
+                        "Added feeder '{}' from camera XY -> nozzle X:{:.2} Y:{:.2}",
+                        tabs.new_feeder_id, nozzle_start.x.0, nozzle_start.y.0
+                    ));
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    tabs.library_error = Some(msg.clone());
+                    logs.push(format!("AddFeeder error: {msg}"));
+                }
             }
         }
     });
@@ -928,20 +1049,25 @@ fn render_feeders_tab(
 
     let feeders = engine.project().feeders.clone();
     let mut updated_feeder: Option<StripFeeder> = None;
+    let mut capture_feeder_id: Option<String> = None;
+    let mut advance_feeder_id: Option<String> = None;
+    let mut reset_feeder_id: Option<String> = None;
     let mut removed_feeder: Option<String> = None;
 
     TableBuilder::new(ui)
         .striped(true)
-        .column(Column::initial(70.0))
-        .column(Column::initial(150.0))
-        .column(Column::initial(85.0))
-        .column(Column::initial(85.0))
-        .column(Column::initial(70.0))
-        .column(Column::initial(70.0))
+        .resizable(true)
+        .column(Column::initial(55.0))
+        .column(Column::initial(135.0))
+        .column(Column::initial(72.0))
+        .column(Column::initial(72.0))
+        .column(Column::initial(64.0))
+        .column(Column::initial(62.0))
+        .column(Column::initial(54.0))
         .column(Column::remainder())
         .header(22.0, |mut h| {
             for title in [
-                "ID", "Part ID", "Start X", "Start Y", "Pitch", "Pocket #", "Actions",
+                "ID", "Part ID", "Start X", "Start Y", "Pitch", "Dir°", "Idx", "Actions",
             ] {
                 h.col(|ui| {
                     ui.strong(title);
@@ -954,41 +1080,90 @@ fn render_feeders_tab(
                     row.col(|ui| {
                         ui.monospace(&feeder.id);
                     });
+                    let mut edited = feeder.clone();
+                    let mut changed = false;
                     row.col(|ui| {
-                        ui.monospace(&feeder.part_id);
+                        let combo_id = format!("feeder_part_combo_{}", feeder.id);
+                        egui::ComboBox::from_id_salt(combo_id)
+                            .selected_text(&edited.part_id)
+                            .width(120.0)
+                            .show_ui(ui, |ui| {
+                                for pid in &part_ids {
+                                    if ui
+                                        .selectable_value(&mut edited.part_id, pid.clone(), pid)
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                }
+                            });
                     });
                     row.col(|ui| {
-                        ui.monospace(format!("{:.2}", feeder.start_pos.x.0));
+                        changed |= ui
+                            .add(egui::DragValue::new(&mut edited.start_pos.x.0).speed(0.2))
+                            .changed();
                     });
                     row.col(|ui| {
-                        ui.monospace(format!("{:.2}", feeder.start_pos.y.0));
+                        changed |= ui
+                            .add(egui::DragValue::new(&mut edited.start_pos.y.0).speed(0.2))
+                            .changed();
                     });
                     row.col(|ui| {
-                        ui.monospace(format!("{:.1} mm", feeder.pitch_mm.0));
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut edited.pitch_mm.0)
+                                    .speed(0.5)
+                                    .range(1.0..=32.0),
+                            )
+                            .changed();
                     });
+                    row.col(|ui| {
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut edited.direction_deg.0)
+                                    .speed(1.0)
+                                    .range(-180.0..=360.0),
+                            )
+                            .changed();
+                    });
+                    if changed {
+                        updated_feeder = Some(edited);
+                    }
                     row.col(|ui| {
                         ui.monospace(format!("{}", feeder.current_index));
                     });
                     row.col(|ui| {
+                        if ui
+                            .small_button("Capture from Camera")
+                            .on_hover_text(
+                                "Set feeder start_pos from current head XY + camera offset",
+                            )
+                            .clicked()
+                        {
+                            capture_feeder_id = Some(feeder.id.clone());
+                        }
+                        if ui
+                            .small_button("Test Pick")
+                            .on_hover_text("Move nozzle to active pocket and run test vacuum pick")
+                            .clicked()
+                        {
+                            out_cmd = Some(WorkspaceCommand::TestPickFeeder {
+                                feeder_id: feeder.id.clone(),
+                            });
+                        }
                         if ui.small_button("Fly To").clicked() {
-                            let rad = feeder.direction_deg.0.to_radians();
-                            let d = (feeder.current_index as f64) * feeder.pitch_mm.0;
+                            let pick = feeder.pick_location();
                             out_cmd = Some(WorkspaceCommand::FlyHeadTo {
-                                x_mm: feeder.start_pos.x.0 + d * rad.cos(),
-                                y_mm: feeder.start_pos.y.0 + d * rad.sin(),
+                                x_mm: pick.x.0,
+                                y_mm: pick.y.0,
                                 label: format!("Feeder {}", feeder.id),
                             });
                         }
-                        if ui.small_button("Capture XY").clicked() {
-                            let mut f = feeder.clone();
-                            f.start_pos.x = head.x;
-                            f.start_pos.y = head.y;
-                            updated_feeder = Some(f);
-                        }
                         if ui.small_button("+1").clicked() {
-                            let mut f = feeder.clone();
-                            f.current_index += 1;
-                            updated_feeder = Some(f);
+                            advance_feeder_id = Some(feeder.id.clone());
+                        }
+                        if ui.small_button("Reset").clicked() {
+                            reset_feeder_id = Some(feeder.id.clone());
                         }
                         if ui.small_button("Delete").clicked() {
                             removed_feeder = Some(feeder.id.clone());
@@ -1000,13 +1175,44 @@ fn render_feeders_tab(
 
     if let Some(f) = updated_feeder {
         let id = f.id.clone();
-        if let Err(e) = engine.execute(Command::UpdateFeeder(f)) {
-            logs.push(format!("UpdateFeeder '{id}' error: {e}"));
+        match engine.execute(Command::UpdateFeeder(f)) {
+            Ok(()) => tabs.library_error = None,
+            Err(e) => {
+                let msg = e.to_string();
+                tabs.library_error = Some(msg.clone());
+                logs.push(format!("UpdateFeeder '{id}' error: {msg}"));
+            }
         }
+    }
+    if let Some(fid) = capture_feeder_id {
+        match capture_feeder_start_from_camera(engine, &fid, head) {
+            Ok(pos) => {
+                tabs.library_error = None;
+                logs.push(format!(
+                    "Captured feeder '{fid}' start_pos from camera -> X:{:.2} Y:{:.2}",
+                    pos.x.0, pos.y.0
+                ));
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                tabs.library_error = Some(msg.clone());
+                logs.push(format!("Capture feeder '{fid}' error: {msg}"));
+            }
+        }
+    }
+    if let Some(id) = advance_feeder_id {
+        let _ = engine.execute(Command::AdvanceFeeder { id });
+    }
+    if let Some(id) = reset_feeder_id {
+        let _ = engine.execute(Command::ResetFeeder { id });
     }
     if let Some(id) = removed_feeder {
         if let Err(e) = engine.execute(Command::RemoveFeeder { id: id.clone() }) {
-            logs.push(format!("RemoveFeeder '{id}' error: {e}"));
+            let msg = e.to_string();
+            tabs.library_error = Some(msg.clone());
+            logs.push(format!("RemoveFeeder '{id}' error: {msg}"));
+        } else {
+            tabs.library_error = None;
         }
     }
 
