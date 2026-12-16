@@ -63,6 +63,11 @@ pub trait Camera {
     fn capture_frame(&mut self) -> Result<Frame, HalError>;
 }
 
+/// Clamp an illumination brightness value against a configured per-channel ceiling.
+pub fn clamp_brightness(brightness: u8, max_brightness: u8) -> u8 {
+    brightness.min(max_brightness)
+}
+
 /// Independent illumination control for top and bottom camera ring LEDs.
 pub trait Light {
     /// Set brightness (`0..=255`) for `channel`.
