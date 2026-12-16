@@ -100,11 +100,51 @@ impl GcodeTransport for SerialGcodeTransport {
     }
 }
 
+/// Metadata summary for a discovered host serial port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SerialPortSummary {
+    /// OS device / port identifier (e.g. `"COM3"`, `"/dev/ttyUSB0"`).
+    pub port_name: String,
+    /// Human-readable port transport classification (`"USB"`, `"PCI"`, `"Bluetooth"`, `"Unknown"`).
+    pub port_type_label: String,
+    /// USB Vendor ID and Product ID when the port is a USB serial adapter.
+    pub usb_vid_pid: Option<(u16, u16)>,
+}
+
 /// Discover available serial port names on the host system.
 pub fn list_serial_ports() -> Result<Vec<String>, HalError> {
+    Ok(discover_serial_ports()?
+        .into_iter()
+        .map(|p| p.port_name)
+        .collect())
+}
+
+/// Discover available serial ports on the host system along with transport metadata.
+pub fn discover_serial_ports() -> Result<Vec<SerialPortSummary>, HalError> {
     let ports = serialport::available_ports()
         .map_err(|e| HalError::Comm(format!("port enumeration failed: {e}")))?;
-    Ok(ports.into_iter().map(|p| p.port_name).collect())
+    Ok(ports
+        .into_iter()
+        .map(|p| {
+            let (port_type_label, usb_vid_pid) = match p.port_type {
+                serialport::SerialPortType::UsbPort(info) => {
+                    let label = match info.product {
+                        Some(prod) if !prod.is_empty() => format!("USB ({prod})"),
+                        _ => "USB".to_string(),
+                    };
+                    (label, Some((info.vid, info.pid)))
+                }
+                serialport::SerialPortType::PciPort => ("PCI".to_string(), None),
+                serialport::SerialPortType::BluetoothPort => ("Bluetooth".to_string(), None),
+                serialport::SerialPortType::Unknown => ("Unknown".to_string(), None),
+            };
+            SerialPortSummary {
+                port_name: p.port_name,
+                port_type_label,
+                usb_vid_pid,
+            }
+        })
+        .collect())
 }
 
 /// Format a linear G-code move (`G1`) converting `speed_mm_s` into `F` (`mm/min`).
@@ -117,6 +157,8 @@ pub fn format_move_command(target: Location, speed_mm_s: f64, rotation_axis: cha
 }
 
 /// Parse an `M114` coordinate report line (e.g. `"X:10.00 Y:20.50 Z:-1.20 C:90.00 Count ..."`).
+///
+/// Rejects non-finite (`NaN`, `inf`) or malformed axis coordinates by returning `None`.
 pub fn parse_m114_position(line: &str, rotation_axis: char) -> Option<Location> {
     let mut x = None;
     let mut y = None;
@@ -131,13 +173,17 @@ pub fn parse_m114_position(line: &str, rotation_axis: char) -> Option<Location> 
             break;
         }
         if let Some(val) = upper.strip_prefix("X:") {
-            x = val.parse::<f64>().ok().map(Mm);
+            x = val.parse::<f64>().ok().filter(|v| v.is_finite()).map(Mm);
+            x?;
         } else if let Some(val) = upper.strip_prefix("Y:") {
-            y = val.parse::<f64>().ok().map(Mm);
+            y = val.parse::<f64>().ok().filter(|v| v.is_finite()).map(Mm);
+            y?;
         } else if let Some(val) = upper.strip_prefix("Z:") {
-            z = val.parse::<f64>().ok().map(Mm);
+            z = val.parse::<f64>().ok().filter(|v| v.is_finite()).map(Mm);
+            z?;
         } else if let Some(val) = upper.strip_prefix(&rot_prefix) {
-            if let Ok(deg) = val.parse::<f64>() {
+            if !val.is_empty() {
+                let deg = val.parse::<f64>().ok().filter(|v| v.is_finite())?;
                 rot = Deg(deg);
             }
         }
@@ -149,6 +195,46 @@ pub fn parse_m114_position(line: &str, rotation_axis: char) -> Option<Location> 
         z: z?,
         rotation: rot,
     })
+}
+
+/// Structured classification of a single G-code controller response line.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GcodeResponseLine {
+    /// Blank or whitespace-only line.
+    Empty,
+    /// Command acknowledgement (`"ok"` or `"ok <payload>"`).
+    Ok(Option<String>),
+    /// Controller error or alarm (`"error:..."`, `"ALARM:..."`, `"!!..."`).
+    Error(String),
+    /// Bare `M114` coordinate report line.
+    Position(Location),
+    /// Informational controller message (e.g. `"echo:busy: processing"`).
+    Chatter(String),
+}
+
+/// Classify and parse a single raw response line from a G-code controller.
+pub fn parse_gcode_response_line(line: &str, rotation_axis: char) -> GcodeResponseLine {
+    let clean = line.trim();
+    if clean.is_empty() {
+        return GcodeResponseLine::Empty;
+    }
+
+    let lower = clean.to_ascii_lowercase();
+    if lower.starts_with("error:") || lower.starts_with("alarm:") || lower.starts_with("!!") {
+        return GcodeResponseLine::Error(clean.to_string());
+    }
+    if lower == "ok" {
+        return GcodeResponseLine::Ok(None);
+    }
+    if lower.starts_with("ok ") {
+        let rest = clean.get(3..).map(|s| s.trim().to_string());
+        return GcodeResponseLine::Ok(rest.filter(|s| !s.is_empty()));
+    }
+    if let Some(loc) = parse_m114_position(clean, rotation_axis) {
+        return GcodeResponseLine::Position(loc);
+    }
+
+    GcodeResponseLine::Chatter(clean.to_string())
 }
 
 /// G-code motion and actuator controller generic over [`GcodeTransport`].
@@ -197,20 +283,23 @@ impl<T: GcodeTransport> GcodeController<T> {
         for _ in 0..256 {
             let resp = self.transport.read_line()?;
             let clean = resp.trim();
-            if clean.is_empty() {
-                continue;
+            if !clean.is_empty() {
+                log::debug!("G-code RX: {clean}");
             }
-            log::debug!("G-code RX: {clean}");
 
-            let lower = clean.to_ascii_lowercase();
-            if lower.starts_with("error:") || lower.starts_with("!!") {
-                return Err(HalError::Comm(format!("controller error: {clean}")));
+            match parse_gcode_response_line(clean, self.config.rotation_axis) {
+                GcodeResponseLine::Empty => continue,
+                GcodeResponseLine::Error(msg) => {
+                    return Err(HalError::Comm(format!("controller error: {msg}")));
+                }
+                GcodeResponseLine::Ok(_) => {
+                    lines.push(clean.to_string());
+                    return Ok(lines);
+                }
+                GcodeResponseLine::Position(_) | GcodeResponseLine::Chatter(_) => {
+                    lines.push(clean.to_string());
+                }
             }
-            if lower == "ok" || lower.starts_with("ok ") {
-                lines.push(clean.to_string());
-                return Ok(lines);
-            }
-            lines.push(clean.to_string());
         }
 
         Err(HalError::Comm(
@@ -222,11 +311,18 @@ impl<T: GcodeTransport> GcodeController<T> {
     pub fn query_position(&mut self) -> Result<Location, HalError> {
         let lines = self.send_command("M114")?;
         for line in &lines {
-            // Also handle `ok X:10.0 Y:20.0 ...` single-line Smoothieware responses.
-            let candidate = line.strip_prefix("ok ").unwrap_or(line.as_str());
-            if let Some(loc) = parse_m114_position(candidate, self.config.rotation_axis) {
-                self.pos = loc;
-                return Ok(loc);
+            match parse_gcode_response_line(line, self.config.rotation_axis) {
+                GcodeResponseLine::Position(loc) => {
+                    self.pos = loc;
+                    return Ok(loc);
+                }
+                GcodeResponseLine::Ok(Some(payload)) => {
+                    if let Some(loc) = parse_m114_position(&payload, self.config.rotation_axis) {
+                        self.pos = loc;
+                        return Ok(loc);
+                    }
+                }
+                _ => {}
             }
         }
         Err(HalError::Comm(format!(
@@ -439,5 +535,44 @@ mod tests {
             vec!["M42 P10 S1", "G4 P90", "M42 P10 S0", "G4 P45"]
         );
         Ok(())
+    }
+
+    #[test]
+    fn response_line_classifier_and_malformed_m114_handling() {
+        assert_eq!(
+            parse_gcode_response_line("   ", 'C'),
+            GcodeResponseLine::Empty
+        );
+        assert_eq!(
+            parse_gcode_response_line("ok", 'C'),
+            GcodeResponseLine::Ok(None)
+        );
+        assert_eq!(
+            parse_gcode_response_line("ok C: X:1.0 Y:2.0 Z:0.0", 'C'),
+            GcodeResponseLine::Ok(Some("C: X:1.0 Y:2.0 Z:0.0".to_string()))
+        );
+        assert_eq!(
+            parse_gcode_response_line("ALARM: Hard limit", 'C'),
+            GcodeResponseLine::Error("ALARM: Hard limit".to_string())
+        );
+        assert_eq!(
+            parse_gcode_response_line("!! Kill called", 'C'),
+            GcodeResponseLine::Error("!! Kill called".to_string())
+        );
+        assert_eq!(
+            parse_gcode_response_line("echo:busy: processing", 'C'),
+            GcodeResponseLine::Chatter("echo:busy: processing".to_string())
+        );
+        assert!(matches!(
+            parse_gcode_response_line("X:1.0 Y:2.0 Z:3.0 C:45.0", 'C'),
+            GcodeResponseLine::Position(_)
+        ));
+
+        // Malformed and non-finite M114 lines must return None cleanly
+        assert_eq!(parse_m114_position("X:NaN Y:2.0 Z:0.0", 'C'), None);
+        assert_eq!(parse_m114_position("X:1.0 Y:inf Z:0.0", 'C'), None);
+        assert_eq!(parse_m114_position("X:abc Y:2.0 Z:0.0", 'C'), None);
+        assert_eq!(parse_m114_position("X:1.0 Y:2.0", 'C'), None);
+        assert_eq!(parse_m114_position("X:1.0 Y:2.0 Z:0.0 C:NaN", 'C'), None);
     }
 }
