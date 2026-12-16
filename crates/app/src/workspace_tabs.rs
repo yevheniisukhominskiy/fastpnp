@@ -3,6 +3,7 @@
 use crate::canvas::{
     board_to_machine, render_table_canvas, CanvasAction, CanvasRenderContext, TableViewport,
 };
+use crate::left_panel::LeftSidebarState;
 use crate::theme::{
     stroke, ACCENT_CYAN, ACCENT_EMERALD, BG_PANEL, BORDER_SUBTLE, COPPER_GOLD, RETICLE_RED,
     TEXT_MUTED,
@@ -155,6 +156,7 @@ pub fn render_workspace_tabs(
     viewport: &mut TableViewport,
     engine: &mut Engine,
     controller: &SimulatedController,
+    left_sidebar: &LeftSidebarState,
     placed_count: usize,
     auto_job_active: bool,
     logs: &mut Vec<String>,
@@ -210,7 +212,7 @@ pub fn render_workspace_tabs(
         WorkspaceTab::Feeders => {
             out_cmd = render_feeders_tab(ui, tabs, engine, controller, logs);
         }
-        WorkspaceTab::Vision => render_vision_tab(ui),
+        WorkspaceTab::Vision => render_vision_tab(ui, left_sidebar),
         WorkspaceTab::MachineSetup => render_machine_setup_tab(ui, tabs),
         WorkspaceTab::Log => render_log_tab(ui, logs),
     }
@@ -1219,12 +1221,66 @@ fn render_feeders_tab(
     out_cmd
 }
 
-fn render_vision_tab(ui: &mut Ui) {
-    ui.heading("Optical Vision Pipeline (MVP Preview)");
+fn render_vision_tab(ui: &mut Ui, left_sidebar: &LeftSidebarState) {
+    ui.heading("Optical Vision Pipeline (Live Telemetry)");
     ui.add_space(6.0);
-    ui.label("• Top Camera tracks board fiducials, placements, and strip feeder pockets live as the head moves.");
+    ui.label("• Top Camera tracks board fiducials, placements, and strip feeder pockets using HeadConfig::nozzle_to_camera_offset.");
     ui.label("• Bottom Camera displays nozzle-held SMD component body silhouette whenever Vacuum is active.");
-    ui.label("• Toggle ring-light illumination directly via the sun icon in the top-right corner of each camera viewport.");
+    ui.label("• Toggle camera channels, ring lights, and Vision overlay in the Cameras toolbar on the left.");
+    ui.separator();
+
+    ui.strong("Top Camera — Circular Fiducial Detection");
+    match &left_sidebar.last_fiducial {
+        Some(det) => {
+            let mm_str = match det.offset_mm(14.0) {
+                Ok(pt) => format!("dX: {:+.3} mm, dY: {:+.3} mm", pt.x.0, pt.y.0),
+                Err(_) => "n/a".to_string(),
+            };
+            ui.monospace(format!(
+                "  • Center: ({:.2}, {:.2}) px  |  Offset: ({:+.2}, {:+.2}) px  |  {}  |  r = {:.1} px",
+                det.center_x_px,
+                det.center_y_px,
+                det.offset_x_px,
+                det.offset_y_px,
+                mm_str,
+                det.radius_px
+            ));
+        }
+        None => {
+            ui.label(
+                RichText::new("  • No circular fiducial detected in current Top camera frame.")
+                    .color(TEXT_MUTED),
+            );
+        }
+    }
+
+    ui.add_space(6.0);
+    ui.strong("Bottom Camera — Part Alignment");
+    match &left_sidebar.last_part_alignment {
+        Some(align) => {
+            let mm_str = match align.offset_mm(14.0) {
+                Ok(pt) => format!("dX: {:+.3} mm, dY: {:+.3} mm", pt.x.0, pt.y.0),
+                Err(_) => "n/a".to_string(),
+            };
+            ui.monospace(format!(
+                "  • Center: ({:.2}, {:.2}) px  |  {}  |  Angle: {:+.2}°  |  Box: {:.1} x {:.1} px",
+                align.center_x_px,
+                align.center_y_px,
+                mm_str,
+                align.rotation.0,
+                align.major_length_px,
+                align.minor_width_px
+            ));
+        }
+        None => {
+            ui.label(
+                RichText::new(
+                    "  • No component detected on nozzle in current Bottom camera frame.",
+                )
+                .color(TEXT_MUTED),
+            );
+        }
+    }
 }
 
 fn render_machine_setup_tab(ui: &mut Ui, tabs: &mut WorkspaceTabsState) {
