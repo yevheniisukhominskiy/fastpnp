@@ -245,6 +245,16 @@ D2      GREEN   LED_0603  52.0    26.0    270.0  top
             return;
         };
 
+        if !placement.enabled {
+            self.placed_count += 1;
+            self.active_stage = None;
+            self.logs.push(format!(
+                "Skipped disabled placement {}",
+                placement.designator
+            ));
+            return;
+        }
+
         let matched_feeder = self
             .engine
             .project()
@@ -357,6 +367,40 @@ D2      GREEN   LED_0603  52.0    26.0    270.0  top
         }
     }
 
+    /// Move the simulated nozzle over the active pocket of `feeder_id` and run a test pick.
+    pub fn test_pick_feeder(&mut self, feeder_id: &str) {
+        let Some(feeder) = self
+            .engine
+            .project()
+            .feeders
+            .iter()
+            .find(|f| f.id == feeder_id)
+            .cloned()
+        else {
+            self.logs
+                .push(format!("Test Pick error: feeder '{feeder_id}' not found"));
+            return;
+        };
+
+        if !self.controller.is_homed() {
+            let _ = self.controller.home();
+        }
+        let mut pick_pos = feeder.pick_location();
+        pick_pos.z = Mm(pick_pos.z.0 + self.engine.project().head_config.pick_z_offset.0);
+        let speed = self.left_sidebar.effective_speed_mm_s();
+
+        if let Err(err) = self.controller.move_to(pick_pos, speed) {
+            self.logs.push(format!("Test Pick move error: {err}"));
+            return;
+        }
+        let _ = self.controller.pick_with_dwell();
+        let _ = self.controller.set_vacuum(false);
+        self.logs.push(format!(
+            "Test Pick on feeder '{}' pocket #{} (X:{:.2} Y:{:.2} Z:{:.2})",
+            feeder.id, feeder.current_index, pick_pos.x.0, pick_pos.y.0, pick_pos.z.0
+        ));
+    }
+
     fn handle_workspace_command(&mut self, cmd: WorkspaceCommand) {
         match cmd {
             WorkspaceCommand::StartAutoJob => {
@@ -418,6 +462,9 @@ D2      GREEN   LED_0603  52.0    26.0    270.0  top
                     self.logs
                         .push(format!("Moving head to {label} (X:{x_mm:.2} Y:{y_mm:.2})"));
                 }
+            }
+            WorkspaceCommand::TestPickFeeder { feeder_id } => {
+                self.test_pick_feeder(&feeder_id);
             }
         }
     }
@@ -759,5 +806,44 @@ mod tests {
             .parts
             .iter()
             .any(|p| p.id == "QFN_16::SENSOR"));
+    }
+
+    #[test]
+    fn strip_feeder_capture_from_camera_and_test_pick_apply_offset() {
+        let mut app = FastPnpDesktopApp::default();
+
+        // Set known nozzle_to_camera_offset (30.0, -10.0) mm
+        let mut cfg = app.engine.project().head_config;
+        cfg.nozzle_to_camera_offset = fastpnp_units::Point2D {
+            x: Mm(30.0),
+            y: Mm(-10.0),
+        };
+        assert!(app.engine.execute(Command::SetHeadConfig(cfg)).is_ok());
+
+        // Camera aligned at head (15.0, 40.0) -> nozzle start_pos becomes (45.0, 30.0)
+        let cam_head_pos = Location {
+            x: Mm(15.0),
+            y: Mm(40.0),
+            z: Mm(5.0),
+            rotation: Deg(0.0),
+        };
+        let captured =
+            workspace_tabs::capture_feeder_start_from_camera(&mut app.engine, "F1", cam_head_pos);
+        assert!(captured.is_ok());
+        if let Ok(pos) = captured {
+            assert_eq!(pos.x, Mm(45.0));
+            assert_eq!(pos.y, Mm(30.0));
+        }
+
+        // Inline update of pitch_mm immediately updates project state
+        let mut f1 = app.engine.project().feeders[0].clone();
+        f1.pitch_mm = Mm(8.0);
+        assert!(app.engine.execute(Command::UpdateFeeder(f1)).is_ok());
+        assert_eq!(app.engine.project().feeders[0].pitch_mm, Mm(8.0));
+
+        // Test Pick moves head target to feeder F1 pocket 0 (45.0, 30.0)
+        app.test_pick_feeder("F1");
+        assert_eq!(app.controller.target_position().x, Mm(45.0));
+        assert_eq!(app.controller.target_position().y, Mm(30.0));
     }
 }
