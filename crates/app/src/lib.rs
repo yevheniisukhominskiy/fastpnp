@@ -615,7 +615,7 @@ impl eframe::App for FastPnpDesktopApp {
                 render_left_sidebar(
                     ui,
                     &mut self.left_sidebar,
-                    self.engine.project(),
+                    &mut self.engine,
                     &mut self.controller,
                     &mut self.logs,
                 );
