@@ -13,9 +13,10 @@ use canvas::{board_to_machine, TableViewport};
 use egui::{Color32, CornerRadius, RichText};
 use fastpnp_engine::{Command, Engine, Fiducial, JobState, Package, StripFeeder};
 use fastpnp_hal::{Actuator, CameraChannel, Light, MotionController, SimulatedController};
-use fastpnp_storage::import_kicad_pos;
+use fastpnp_storage::{import_kicad_pos, load_project, save_project, StorageError};
 use fastpnp_units::{Deg, Location, Mm};
 use left_panel::{render_left_sidebar, LeftSidebarState};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use theme::{
     apply_industrial_dark_theme, stroke, ACCENT_CYAN, ACCENT_EMERALD, BG_PANEL, BORDER_SUBTLE,
@@ -62,6 +63,8 @@ pub struct FastPnpDesktopApp {
     step_once_active: bool,
     /// Current micro-stage of the active placement animation.
     active_stage: Option<AnimatedJobStage>,
+    /// Default file path used for Save/Load Project JSON actions.
+    pub project_path: PathBuf,
     /// Chronological operator & command log.
     pub logs: Vec<String>,
 }
@@ -78,6 +81,7 @@ impl Default for FastPnpDesktopApp {
             auto_job_running: false,
             step_once_active: false,
             active_stage: None,
+            project_path: PathBuf::from("fastpnp-project.json"),
             logs: Vec::new(),
         };
         app.init_demo_workspace();
@@ -90,6 +94,28 @@ impl FastPnpDesktopApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         apply_industrial_dark_theme(&cc.egui_ctx);
         Self::default()
+    }
+
+    /// Save the active project deterministically to `path` in JSON format.
+    pub fn save_project_file(&mut self, path: &Path) -> Result<(), StorageError> {
+        save_project(path, self.engine.project())?;
+        self.logs
+            .push(format!("Saved project to {}", path.display()));
+        Ok(())
+    }
+
+    /// Load a JSON project from `path` into the authoritative [`Engine`].
+    pub fn load_project_file(&mut self, path: &Path) -> Result<(), StorageError> {
+        let loaded = load_project(path)?;
+        self.engine = Engine::from_project(loaded);
+        self.placed_count = self.engine.project().current_job_index;
+        self.auto_job_running = false;
+        self.step_once_active = false;
+        self.active_stage = None;
+        self.tabs.library_error = None;
+        self.logs
+            .push(format!("Loaded project from {}", path.display()));
+        Ok(())
     }
 
     /// Populate a realistic demo PCB, packages, parts, fiducials, and strip feeders.
@@ -402,6 +428,25 @@ D2      GREEN   LED_0603  52.0    26.0    270.0  top
             ui.separator();
 
             ui.menu_button("File", |ui| {
+                if ui.button("Save Project JSON").clicked() {
+                    let path = self.project_path.clone();
+                    if let Err(err) = self.save_project_file(&path) {
+                        let msg = err.to_string();
+                        self.tabs.library_error = Some(msg.clone());
+                        self.logs.push(format!("Save error: {msg}"));
+                    }
+                    ui.close_menu();
+                }
+                if ui.button("Load Project JSON").clicked() {
+                    let path = self.project_path.clone();
+                    if let Err(err) = self.load_project_file(&path) {
+                        let msg = err.to_string();
+                        self.tabs.library_error = Some(msg.clone());
+                        self.logs.push(format!("Load error: {msg}"));
+                    }
+                    ui.close_menu();
+                }
+                ui.separator();
                 if ui.button("Load Demo SMT Project").clicked() {
                     self.init_demo_workspace();
                     ui.close_menu();
@@ -660,5 +705,59 @@ mod tests {
         assert_eq!(app.placed_count, 1);
         assert_eq!(app.engine.project().feeders[0].current_index, 1);
         assert!(!app.controller.is_vacuum_active());
+    }
+
+    #[test]
+    fn package_part_editor_commands_in_use_error_and_save_load_roundtrip() {
+        let mut app = FastPnpDesktopApp::default();
+
+        // 1. Add a new Package and Part through Engine commands
+        let new_pkg = Package {
+            id: "QFN_16".to_string(),
+            width_mm: Mm(3.0),
+            height_mm: Mm(3.0),
+            thickness_mm: Mm(0.8),
+            pick_vacuum_level: 0.75,
+        };
+        assert!(app.engine.execute(Command::AddPackage(new_pkg)).is_ok());
+
+        let new_part = fastpnp_engine::Part {
+            id: "QFN_16::SENSOR".to_string(),
+            value: "IMU".to_string(),
+            package_id: "QFN_16".to_string(),
+            height_mm: Mm(0.8),
+        };
+        assert!(app.engine.execute(Command::AddPart(new_part)).is_ok());
+
+        // 2. Attempting to remove referenced Package returns explicit PackageInUse error
+        let del_err = app.engine.execute(Command::RemovePackage {
+            id: "QFN_16".to_string(),
+        });
+        assert!(matches!(
+            del_err,
+            Err(fastpnp_engine::EngineError::PackageInUse(_, _))
+        ));
+
+        // 3. Save & reload via FastPnpDesktopApp preserves the newly created Package and Part
+        let mut path = std::env::temp_dir();
+        path.push("fastpnp_desktop_pkg_part_roundtrip.json");
+        assert!(app.save_project_file(&path).is_ok());
+
+        app.engine = Engine::new("cleared");
+        assert!(app.load_project_file(&path).is_ok());
+        let _ = std::fs::remove_file(&path);
+
+        assert!(app
+            .engine
+            .project()
+            .packages
+            .iter()
+            .any(|p| p.id == "QFN_16"));
+        assert!(app
+            .engine
+            .project()
+            .parts
+            .iter()
+            .any(|p| p.id == "QFN_16::SENSOR"));
     }
 }
