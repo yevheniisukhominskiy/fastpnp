@@ -9,8 +9,9 @@ pub mod gcode;
 
 pub use camera::{Camera, CameraChannel, Frame, Light, SimulatedCamera};
 pub use gcode::{
-    format_move_command, list_serial_ports, parse_m114_position, GcodeConfig, GcodeController,
-    GcodeTransport, SerialGcodeTransport,
+    discover_serial_ports, format_move_command, list_serial_ports, parse_gcode_response_line,
+    parse_m114_position, GcodeConfig, GcodeController, GcodeResponseLine, GcodeTransport,
+    SerialGcodeTransport, SerialPortSummary,
 };
 
 use fastpnp_units::{Deg, Location, Mm};
