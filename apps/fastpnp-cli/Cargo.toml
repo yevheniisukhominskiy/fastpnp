@@ -11,4 +11,5 @@ workspace = true
 fastpnp-app.workspace = true
 fastpnp-engine.workspace = true
 fastpnp-hal.workspace = true
+fastpnp-mcp = { path = "../../crates/mcp" }
 fastpnp-units.workspace = true

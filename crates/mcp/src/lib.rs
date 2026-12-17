@@ -13,6 +13,8 @@ use serde_json::{json, Value};
 use std::time::Duration;
 use thiserror::Error;
 
+pub mod stdio;
+
 /// Errors returned by MCP tool dispatch.
 #[derive(Debug, Error)]
 pub enum McpError {
