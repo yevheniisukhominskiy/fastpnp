@@ -150,6 +150,11 @@ pub fn list_tools() -> Vec<McpToolInfo> {
                 .to_string(),
         },
         McpToolInfo {
+            name: "get_machine_status".to_string(),
+            description: "Inspect current machine position, vacuum state, and job state"
+                .to_string(),
+        },
+        McpToolInfo {
             name: "list_feeders".to_string(),
             description: "List all configured strip feeders and their pocket indices".to_string(),
         },
@@ -219,6 +224,12 @@ where
                 }
             }))
         }
+        "get_machine_status" => Ok(json!({
+            "position": controller.position(),
+            "vacuum_active": controller.is_vacuum_active(),
+            "job_state": engine.project().job_state,
+            "placement_count": engine.project().board.placements.len(),
+        })),
         "list_feeders" => serde_json::to_value(&engine.project().feeders)
             .map_err(|e| McpError::InvalidParams(e.to_string())),
         "add_package" => {
