@@ -8,6 +8,21 @@ use fastpnp_units::{Deg, Location, Mm};
 fn main() {
     let mut app = FastPnpApp::default();
 
+    if std::env::args().any(|arg| arg == "--mcp") {
+        let stdin = std::io::stdin();
+        let stdout = std::io::stdout();
+        if let Err(err) = fastpnp_mcp::stdio::serve_stdio(
+            stdin.lock(),
+            stdout.lock(),
+            &mut app.engine,
+            &mut app.controller,
+        ) {
+            eprintln!("MCP stdio error: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if let Err(err) = app.controller.home() {
         eprintln!("Failed to home simulator: {err}");
         std::process::exit(1);
