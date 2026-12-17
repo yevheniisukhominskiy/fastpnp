@@ -27,6 +27,8 @@ Fast, deterministic, cross-platform Pick-and-Place (SMT) controller written in R
 
 ## Quick Start
 
+See [docs/quickstart.md](docs/quickstart.md) for the full step-by-step guide (including KiCad `.pos` import, MCP `stdio` mode, and `nozzle_to_camera_offset` calibration).
+
 ```sh
 cargo build --workspace
 cargo test --workspace
