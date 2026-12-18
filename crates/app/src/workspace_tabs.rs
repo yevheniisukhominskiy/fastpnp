@@ -221,29 +221,17 @@ pub fn render_workspace_tabs(
 }
 
 /// Capture the first pocket XY of `feeder_id` from the current top-camera head position,
-/// applying `head_config.nozzle_to_camera_offset` so the nozzle lands on the viewed feature.
+/// applying `head_config.nozzle_to_camera_offset` via [`fastpnp_engine::use_cases::capture_feeder_position_at`].
 pub fn capture_feeder_start_from_camera(
     engine: &mut Engine,
     feeder_id: &str,
     camera_aligned_head_pos: Location,
 ) -> Result<Location, fastpnp_engine::EngineError> {
-    let mut feeder = engine
-        .project()
-        .feeders
-        .iter()
-        .find(|f| f.id == feeder_id)
-        .cloned()
-        .ok_or_else(|| fastpnp_engine::EngineError::FeederNotFound(feeder_id.to_string()))?;
-
-    let nozzle_loc = engine
-        .project()
-        .head_config
-        .camera_to_nozzle(camera_aligned_head_pos);
-    feeder.start_pos.x = nozzle_loc.x;
-    feeder.start_pos.y = nozzle_loc.y;
-    let updated_start = feeder.start_pos;
-    engine.execute(Command::UpdateFeeder(feeder))?;
-    Ok(updated_start)
+    fastpnp_engine::use_cases::capture_feeder_position_at(
+        engine,
+        feeder_id,
+        camera_aligned_head_pos,
+    )
 }
 
 fn render_job_tab(
