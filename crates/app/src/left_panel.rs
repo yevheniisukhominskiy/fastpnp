@@ -9,10 +9,14 @@ use egui::{
     Align2, Color32, ColorImage, CornerRadius, FontId, Pos2, Rect, RichText, Sense, StrokeKind,
     TextureHandle, TextureOptions, Ui, Vec2,
 };
+use fastpnp_engine::ports::CameraSlot;
+pub use fastpnp_engine::ports::JogAxis;
+use fastpnp_engine::use_cases::{self, JogRequest, SetLightRequest, UseCaseError};
 use fastpnp_engine::{Command, Engine, Project};
+#[cfg(test)]
+use fastpnp_hal::HalError;
 use fastpnp_hal::{
-    Actuator, Camera, CameraChannel, HalError, Light, MotionController, SimulatedCamera,
-    SimulatedController,
+    Actuator, Camera, CameraChannel, Light, MotionController, SimulatedCamera, SimulatedController,
 };
 use fastpnp_units::{Deg, Location, Mm};
 use fastpnp_vision::{
@@ -39,19 +43,6 @@ impl CameraLayout {
             Self::BottomOnly => "Bottom Camera Only",
         }
     }
-}
-
-/// Axis selector for manual jogging.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum JogAxis {
-    /// Machine X axis (mm).
-    X,
-    /// Machine Y axis (mm).
-    Y,
-    /// Machine Z axis (mm).
-    Z,
-    /// Nozzle rotation C axis (degrees).
-    C,
 }
 
 /// Supported manual jog step increments in millimeters (XYZ) or degrees (C).
@@ -127,46 +118,31 @@ impl LeftSidebarState {
         (f64::from(self.speed_percent) / 100.0 * 250.0).max(5.0)
     }
 
-    /// Home all machine axes on `controller`.
-    pub fn home_machine(&self, controller: &mut SimulatedController) -> Result<(), HalError> {
-        controller.home()
+    /// Home all machine axes on any [`fastpnp_engine::ports::MotionPort`] via the shared use case.
+    pub fn home_machine<M: fastpnp_engine::ports::MotionPort>(
+        &self,
+        motion: &mut M,
+    ) -> Result<Location, UseCaseError<M::Error>> {
+        use_cases::home_machine(motion)
     }
 
-    /// Jog a single `axis` by `sign * self.jog_step` relative to `controller.target_position()`.
-    ///
-    /// Auto-homes the simulated controller if it has not been homed yet, then issues a smooth
-    /// interpolated move and returns the resulting target [`Location`].
-    pub fn jog_axis(
+    /// Jog a single `axis` by `sign * self.jog_step` on any [`fastpnp_engine::ports::MotionPort`]
+    /// via the shared [`use_cases::jog_axis`] use case.
+    pub fn jog_axis<M: fastpnp_engine::ports::MotionPort>(
         &self,
-        controller: &mut SimulatedController,
+        motion: &mut M,
         axis: JogAxis,
         sign: f64,
-    ) -> Result<Location, HalError> {
-        if !controller.is_homed() {
-            controller.home()?;
-        }
-        let base = controller.target_position();
-        let delta = sign * self.jog_step;
-        let next = match axis {
-            JogAxis::X => Location {
-                x: Mm(base.x.0 + delta),
-                ..base
+    ) -> Result<Location, UseCaseError<M::Error>> {
+        use_cases::jog_axis(
+            motion,
+            JogRequest {
+                axis,
+                delta: sign * self.jog_step,
+                speed_mm_s: self.effective_speed_mm_s(),
+                auto_home: true,
             },
-            JogAxis::Y => Location {
-                y: Mm(base.y.0 + delta),
-                ..base
-            },
-            JogAxis::Z => Location {
-                z: Mm(base.z.0 + delta),
-                ..base
-            },
-            JogAxis::C => Location {
-                rotation: Deg(base.rotation.0 + delta),
-                ..base
-            },
-        };
-        controller.move_to(next, self.effective_speed_mm_s())?;
-        Ok(next)
+        )
     }
 }
 
@@ -292,7 +268,14 @@ pub fn render_left_sidebar(
             .on_hover_text("Toggle Top camera ring light")
             .changed()
         {
-            let _ = controller.set_enabled(CameraChannel::Top, top_led);
+            let _ = use_cases::set_light(
+                controller,
+                SetLightRequest {
+                    slot: CameraSlot::Top,
+                    enabled: Some(top_led),
+                    brightness: None,
+                },
+            );
         }
 
         let mut bot_led = controller.is_enabled(CameraChannel::Bottom);
@@ -301,7 +284,14 @@ pub fn render_left_sidebar(
             .on_hover_text("Toggle Bottom camera ring light")
             .changed()
         {
-            let _ = controller.set_enabled(CameraChannel::Bottom, bot_led);
+            let _ = use_cases::set_light(
+                controller,
+                SetLightRequest {
+                    slot: CameraSlot::Bottom,
+                    enabled: Some(bot_led),
+                    brightness: None,
+                },
+            );
         }
 
         ui.toggle_value(&mut state.show_vision_overlay, "Vision")
@@ -631,10 +621,19 @@ fn render_single_camera_viewport(
         if light_on { COPPER_GOLD } else { TEXT_MUTED },
     );
     if light_hovered && response.clicked() {
-        let _ = controller.set_enabled(channel, !light_on);
-        if !light_on && controller.brightness(channel) == 0 {
-            let _ = controller.set_brightness(channel, 200);
-        }
+        let fallback_brightness = if !light_on && controller.brightness(channel) == 0 {
+            Some(200)
+        } else {
+            None
+        };
+        let _ = use_cases::set_light(
+            controller,
+            SetLightRequest {
+                slot: CameraSlot::from(channel),
+                enabled: Some(!light_on),
+                brightness: fallback_brightness,
+            },
+        );
     }
 
     // Bottom-left camera badge (`Top` / `Bottom`) matching OpenPnP screenshot
@@ -849,7 +848,7 @@ fn render_motion_dpad(
                 .on_hover_text("Arm / Home simulated controller")
                 .clicked()
             {
-                let _ = controller.home();
+                let _ = state.home_machine(controller);
                 logs.push("Controller armed & homed".to_string());
             }
         });
@@ -1039,7 +1038,7 @@ fn render_actuators_subtab(
             BG_WIDGET
         });
         if ui.add(btn).clicked() {
-            let _ = controller.set_vacuum(!vac);
+            let _ = use_cases::set_vacuum(controller, !vac);
             logs.push(format!(
                 "Nozzle vacuum switched {}",
                 if !vac { "ON" } else { "OFF" }
@@ -1055,13 +1054,27 @@ fn render_actuators_subtab(
         let mut bright = i32::from(controller.brightness(channel));
         ui.horizontal(|ui| {
             if ui.checkbox(&mut enabled, name).changed() {
-                let _ = controller.set_enabled(channel, enabled);
+                let _ = use_cases::set_light(
+                    controller,
+                    SetLightRequest {
+                        slot: CameraSlot::from(channel),
+                        enabled: Some(enabled),
+                        brightness: None,
+                    },
+                );
             }
             if ui
                 .add(egui::Slider::new(&mut bright, 0..=255).text("PWM"))
                 .changed()
             {
-                let _ = controller.set_brightness(channel, bright.clamp(0, 255) as u8);
+                let _ = use_cases::set_light(
+                    controller,
+                    SetLightRequest {
+                        slot: CameraSlot::from(channel),
+                        enabled: None,
+                        brightness: Some(bright.clamp(0, 255) as u8),
+                    },
+                );
             }
         });
     }
@@ -1089,10 +1102,9 @@ fn jog_to(
     logs: &mut Vec<String>,
 ) {
     if !controller.is_homed() {
-        let _ = controller.home();
         logs.push("Auto-homed simulator before manual jog".to_string());
     }
-    if let Err(err) = controller.move_to(target, speed_mm_s) {
+    if let Err(err) = use_cases::move_to(controller, target, speed_mm_s, true) {
         logs.push(format!("Jog error: {err}"));
     }
 }
@@ -1103,7 +1115,7 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn jog_presets_and_axis_moves_update_position_smoothly() -> Result<(), HalError> {
+    fn jog_presets_and_axis_moves_update_position_smoothly() -> Result<(), UseCaseError<HalError>> {
         // Verify expected step sizes (50, 10, 1.0, 0.1, 0.01)
         let values: Vec<f64> = JOG_STEP_PRESETS.iter().map(|(v, _)| *v).collect();
         for required in [50.0, 10.0, 1.0, 0.1, 0.01] {

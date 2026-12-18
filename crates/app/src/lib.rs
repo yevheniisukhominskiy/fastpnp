@@ -11,9 +11,11 @@ pub mod workspace_tabs;
 
 use canvas::{board_to_machine, TableViewport};
 use egui::{Color32, CornerRadius, RichText};
+use fastpnp_engine::ports::CameraSlot;
+use fastpnp_engine::use_cases::{self, SetLightRequest, UseCaseError};
 use fastpnp_engine::{Command, Engine, Fiducial, JobState, Package, StripFeeder};
-use fastpnp_hal::{Actuator, CameraChannel, Light, MotionController, SimulatedController};
-use fastpnp_storage::{import_kicad_pos, load_project, save_project, StorageError};
+use fastpnp_hal::{Actuator, MotionController, SimulatedController};
+use fastpnp_storage::{FsProjectRepository, StorageError};
 use fastpnp_units::{Deg, Location, Mm};
 use left_panel::{render_left_sidebar, LeftSidebarState};
 use std::path::{Path, PathBuf};
@@ -65,6 +67,8 @@ pub struct FastPnpDesktopApp {
     active_stage: Option<AnimatedJobStage>,
     /// Default file path used for Save/Load Project JSON actions.
     pub project_path: PathBuf,
+    /// Project persistence adapter implementing [`fastpnp_engine::ports::ProjectRepositoryPort`].
+    pub repository: FsProjectRepository,
     /// Chronological operator & command log.
     pub logs: Vec<String>,
 }
@@ -82,6 +86,7 @@ impl Default for FastPnpDesktopApp {
             step_once_active: false,
             active_stage: None,
             project_path: PathBuf::from("fastpnp-project.json"),
+            repository: FsProjectRepository,
             logs: Vec::new(),
         };
         app.init_demo_workspace();
@@ -96,18 +101,17 @@ impl FastPnpDesktopApp {
         Self::default()
     }
 
-    /// Save the active project deterministically to `path` in JSON format.
-    pub fn save_project_file(&mut self, path: &Path) -> Result<(), StorageError> {
-        save_project(path, self.engine.project())?;
+    /// Save the active project deterministically to `path` via [`use_cases::save_project`].
+    pub fn save_project_file(&mut self, path: &Path) -> Result<(), UseCaseError<StorageError>> {
+        use_cases::save_project(&self.engine, &self.repository, path)?;
         self.logs
             .push(format!("Saved project to {}", path.display()));
         Ok(())
     }
 
-    /// Load a JSON project from `path` into the authoritative [`Engine`].
-    pub fn load_project_file(&mut self, path: &Path) -> Result<(), StorageError> {
-        let loaded = load_project(path)?;
-        self.engine = Engine::from_project(loaded);
+    /// Load a JSON project from `path` into the authoritative [`Engine`] via [`use_cases::load_project`].
+    pub fn load_project_file(&mut self, path: &Path) -> Result<(), UseCaseError<StorageError>> {
+        use_cases::load_project(&mut self.engine, &self.repository, path)?;
         self.placed_count = self.engine.project().current_job_index;
         self.auto_job_running = false;
         self.step_once_active = false;
@@ -126,12 +130,24 @@ impl FastPnpDesktopApp {
         self.step_once_active = false;
         self.active_stage = None;
 
-        let _ = self.controller.home();
-        let _ = self.controller.set_vacuum(false);
-        let _ = self.controller.set_brightness(CameraChannel::Top, 220);
-        let _ = self.controller.set_enabled(CameraChannel::Top, true);
-        let _ = self.controller.set_brightness(CameraChannel::Bottom, 200);
-        let _ = self.controller.set_enabled(CameraChannel::Bottom, true);
+        let _ = use_cases::home_machine(&mut self.controller);
+        let _ = use_cases::set_vacuum(&mut self.controller, false);
+        let _ = use_cases::set_light(
+            &mut self.controller,
+            SetLightRequest {
+                slot: CameraSlot::Top,
+                enabled: Some(true),
+                brightness: Some(220),
+            },
+        );
+        let _ = use_cases::set_light(
+            &mut self.controller,
+            SetLightRequest {
+                slot: CameraSlot::Bottom,
+                enabled: Some(true),
+                brightness: Some(200),
+            },
+        );
 
         let demo_pos = "\
 ## Unit = mm, Angle = deg.
@@ -145,7 +161,7 @@ U1      ATtiny  SOIC_8    36.0    15.0    90.0   top
 D1      GREEN   LED_0603  52.0    18.0    270.0  top
 D2      GREEN   LED_0603  52.0    26.0    270.0  top
 ";
-        if let Err(e) = import_kicad_pos(&mut self.engine, demo_pos) {
+        if let Err(e) = use_cases::import_placements(&mut self.engine, &self.repository, demo_pos) {
             self.logs.push(format!("Demo .pos import error: {e}"));
         }
 
@@ -255,23 +271,7 @@ D2      GREEN   LED_0603  52.0    26.0    270.0  top
             return;
         }
 
-        let matched_feeder = self
-            .engine
-            .project()
-            .feeders
-            .iter()
-            .find(|f| {
-                f.part_id == placement.package
-                    || self
-                        .engine
-                        .project()
-                        .parts
-                        .iter()
-                        .any(|pt| pt.id == f.part_id && pt.package_id == placement.package)
-            })
-            .cloned();
-
-        let Some(mut feeder) = matched_feeder else {
+        let Some(feeder) = self.engine.find_feeder_for_package(&placement.package) else {
             let msg = format!(
                 "Missing feeder for {} ({})",
                 placement.designator, placement.package
@@ -289,31 +289,22 @@ D2      GREEN   LED_0603  52.0    26.0    270.0  top
         let speed = self.left_sidebar.effective_speed_mm_s();
         let safe_z = Mm(self.left_sidebar.safe_z_mm);
 
-        if !self.controller.is_homed() {
-            let _ = self.controller.home();
-        }
-
         let stage = self.active_stage.unwrap_or(AnimatedJobStage::FlyToFeeder);
         match stage {
             AnimatedJobStage::FlyToFeeder => {
                 self.viewport.selected_designator = Some(placement.designator.clone());
-                let rad = feeder.direction_deg.0.to_radians();
-                let dist = (feeder.current_index as f64) * feeder.pitch_mm.0;
-                let pick_xy = Location {
-                    x: Mm(feeder.start_pos.x.0 + dist * rad.cos()),
-                    y: Mm(feeder.start_pos.y.0 + dist * rad.sin()),
-                    z: safe_z,
-                    rotation: feeder.start_pos.rotation,
-                };
-                let _ = self.controller.move_to(pick_xy, speed);
+                let mut pick_xy = feeder.pick_location();
+                pick_xy.z = safe_z;
+                let _ = use_cases::move_to(&mut self.controller, pick_xy, speed, true);
                 self.active_stage = Some(AnimatedJobStage::PickAtFeeder);
             }
             AnimatedJobStage::PickAtFeeder => {
-                let _ = self.controller.set_vacuum(true);
+                let _ = use_cases::set_vacuum(&mut self.controller, true);
                 let _ = self.controller.dwell(Duration::from_millis(160));
-                feeder.current_index += 1;
                 let fid = feeder.id.clone();
-                let _ = self.engine.execute(Command::UpdateFeeder(feeder));
+                let _ = self
+                    .engine
+                    .execute(Command::AdvanceFeeder { id: fid.clone() });
                 self.logs.push(format!(
                     "Picked {} ({}) from {}",
                     placement.designator, placement.package, fid
@@ -328,24 +319,26 @@ D2      GREEN   LED_0603  52.0    26.0    270.0  top
                     z: safe_z,
                     rotation: Deg(0.0),
                 };
-                let _ = self.controller.move_to(cam_pit, speed);
+                let _ = use_cases::move_to(&mut self.controller, cam_pit, speed, true);
                 let _ = self.controller.dwell(Duration::from_millis(120));
                 self.active_stage = Some(AnimatedJobStage::FlyToBoardPad);
             }
             AnimatedJobStage::FlyToBoardPad => {
                 let target_pad =
                     board_to_machine(self.engine.project().board.origin, placement.location);
-                let _ = self.controller.move_to(
+                let _ = use_cases::move_to(
+                    &mut self.controller,
                     Location {
                         z: safe_z,
                         ..target_pad
                     },
                     speed,
+                    true,
                 );
                 self.active_stage = Some(AnimatedJobStage::PlaceOnBoard);
             }
             AnimatedJobStage::PlaceOnBoard => {
-                let _ = self.controller.set_vacuum(false);
+                let _ = use_cases::set_vacuum(&mut self.controller, false);
                 let _ = self.controller.dwell(Duration::from_millis(120));
                 self.placed_count += 1;
                 self.active_stage = None;
@@ -356,7 +349,7 @@ D2      GREEN   LED_0603  52.0    26.0    270.0  top
                 if self.step_once_active {
                     self.step_once_active = false;
                     if self.placed_count < total {
-                        let _ = self.engine.execute(Command::SetJobState(JobState::Paused));
+                        let _ = self.engine.pause_job();
                     } else {
                         let _ = self
                             .engine
@@ -367,38 +360,28 @@ D2      GREEN   LED_0603  52.0    26.0    270.0  top
         }
     }
 
-    /// Move the simulated nozzle over the active pocket of `feeder_id` and run a test pick.
+    /// Move the nozzle over the active pocket of `feeder_id` and run a test pick via [`use_cases::test_pick_feeder`].
     pub fn test_pick_feeder(&mut self, feeder_id: &str) {
-        let Some(feeder) = self
+        let speed = self.left_sidebar.effective_speed_mm_s();
+        let pocket_idx = self
             .engine
             .project()
             .feeders
             .iter()
             .find(|f| f.id == feeder_id)
-            .cloned()
-        else {
-            self.logs
-                .push(format!("Test Pick error: feeder '{feeder_id}' not found"));
-            return;
-        };
+            .map_or(0, |f| f.current_index);
 
-        if !self.controller.is_homed() {
-            let _ = self.controller.home();
+        match use_cases::test_pick_feeder(&self.engine, &mut self.controller, feeder_id, speed) {
+            Ok(pick_pos) => {
+                self.logs.push(format!(
+                    "Test Pick on feeder '{feeder_id}' pocket #{pocket_idx} (X:{:.2} Y:{:.2} Z:{:.2})",
+                    pick_pos.x.0, pick_pos.y.0, pick_pos.z.0
+                ));
+            }
+            Err(err) => {
+                self.logs.push(format!("Test Pick error: {err}"));
+            }
         }
-        let mut pick_pos = feeder.pick_location();
-        pick_pos.z = Mm(pick_pos.z.0 + self.engine.project().head_config.pick_z_offset.0);
-        let speed = self.left_sidebar.effective_speed_mm_s();
-
-        if let Err(err) = self.controller.move_to(pick_pos, speed) {
-            self.logs.push(format!("Test Pick move error: {err}"));
-            return;
-        }
-        let _ = self.controller.pick_with_dwell();
-        let _ = self.controller.set_vacuum(false);
-        self.logs.push(format!(
-            "Test Pick on feeder '{}' pocket #{} (X:{:.2} Y:{:.2} Z:{:.2})",
-            feeder.id, feeder.current_index, pick_pos.x.0, pick_pos.y.0, pick_pos.z.0
-        ));
     }
 
     fn handle_workspace_command(&mut self, cmd: WorkspaceCommand) {
@@ -421,7 +404,7 @@ D2      GREEN   LED_0603  52.0    26.0    270.0  top
             WorkspaceCommand::PauseJob => {
                 self.auto_job_running = false;
                 self.step_once_active = false;
-                let _ = self.engine.execute(Command::SetJobState(JobState::Paused));
+                let _ = self.engine.pause_job();
                 self.logs.push("Job paused".to_string());
             }
             WorkspaceCommand::ResetJob => {
@@ -429,13 +412,7 @@ D2      GREEN   LED_0603  52.0    26.0    270.0  top
                 self.step_once_active = false;
                 self.active_stage = None;
                 self.placed_count = 0;
-                let _ = self.controller.set_vacuum(false);
-                let feeders = self.engine.project().feeders.clone();
-                for mut f in feeders {
-                    f.current_index = 0;
-                    let _ = self.engine.execute(Command::UpdateFeeder(f));
-                }
-                let _ = self.engine.execute(Command::SetJobState(JobState::Idle));
+                let _ = use_cases::reset_job_and_feeders(&mut self.engine, &mut self.controller);
                 self.logs
                     .push("Reset job & rewound strip feeders to pocket 0".to_string());
             }
@@ -443,9 +420,6 @@ D2      GREEN   LED_0603  52.0    26.0    270.0  top
                 self.init_demo_workspace();
             }
             WorkspaceCommand::FlyHeadTo { x_mm, y_mm, label } => {
-                if !self.controller.is_homed() {
-                    let _ = self.controller.home();
-                }
                 let cur = self.controller.position();
                 let target = Location {
                     x: Mm(x_mm),
@@ -453,10 +427,12 @@ D2      GREEN   LED_0603  52.0    26.0    270.0  top
                     z: Mm(self.left_sidebar.safe_z_mm),
                     rotation: cur.rotation,
                 };
-                if let Err(e) = self
-                    .controller
-                    .move_to(target, self.left_sidebar.effective_speed_mm_s())
-                {
+                if let Err(e) = use_cases::move_to(
+                    &mut self.controller,
+                    target,
+                    self.left_sidebar.effective_speed_mm_s(),
+                    true,
+                ) {
                     self.logs.push(format!("Move error: {e}"));
                 } else {
                     self.logs
@@ -551,7 +527,7 @@ D2      GREEN   LED_0603  52.0    26.0    270.0  top
 
             ui.menu_button("Machine", |ui| {
                 if ui.button("Home All Axes (G28)").clicked() {
-                    let _ = self.controller.home();
+                    let _ = use_cases::home_machine(&mut self.controller);
                     self.logs.push("Machine homed to (0, 0, 0, 0)".to_string());
                     ui.close_menu();
                 }
@@ -564,7 +540,7 @@ D2      GREEN   LED_0603  52.0    26.0    270.0  top
                     })
                     .clicked()
                 {
-                    let _ = self.controller.set_vacuum(!vac);
+                    let _ = use_cases::set_vacuum(&mut self.controller, !vac);
                     ui.close_menu();
                 }
             });
@@ -846,5 +822,21 @@ mod tests {
         app.test_pick_feeder("F1");
         assert_eq!(app.controller.target_position().x, Mm(45.0));
         assert_eq!(app.controller.target_position().y, Mm(30.0));
+    }
+
+    #[test]
+    fn ui_jog_and_reset_actions_route_through_decoupled_ports() {
+        let sidebar = LeftSidebarState {
+            jog_step: 2.5,
+            speed_percent: 50.0,
+            ..LeftSidebarState::default()
+        };
+        let mut mock_port = fastpnp_engine::ports::InMemoryHardwarePort::new();
+        assert!(sidebar.home_machine(&mut mock_port).is_ok());
+        let moved = sidebar.jog_axis(&mut mock_port, left_panel::JogAxis::Y, -1.0);
+        assert!(moved.is_ok());
+        if let Ok(loc) = moved {
+            assert_eq!(loc.y, Mm(-2.5));
+        }
     }
 }

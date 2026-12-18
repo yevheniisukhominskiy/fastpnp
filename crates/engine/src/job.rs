@@ -263,7 +263,9 @@ impl Engine {
         Ok(placed_in_run)
     }
 
-    fn find_feeder_for_package(&self, pkg_or_part: &str) -> Option<StripFeeder> {
+    /// Resolve the first configured [`StripFeeder`] supplying `pkg_or_part` (matching either
+    /// `feeder.part_id` directly or a registered `Part` whose `package_id` matches).
+    pub fn find_feeder_for_package(&self, pkg_or_part: &str) -> Option<StripFeeder> {
         let project = self.project();
         project
             .feeders
