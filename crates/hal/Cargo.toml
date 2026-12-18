@@ -8,6 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+fastpnp-engine.workspace = true
 fastpnp-units.workspace = true
 thiserror.workspace = true
 log.workspace = true

@@ -4,6 +4,7 @@ pub mod openpnp_xml;
 
 pub use openpnp_xml::{import_openpnp_xml, OpenPnpImportReport};
 
+use fastpnp_engine::ports::ProjectRepositoryPort;
 use fastpnp_engine::{Command, Engine, Package, Part, Placement, Project, CURRENT_SCHEMA_VERSION};
 use fastpnp_units::{Deg, Location, Mm};
 use std::path::Path;
@@ -331,6 +332,31 @@ fn split_csv_line(line: &str, line_no: usize) -> Result<Vec<String>, StorageErro
 
     fields.push(current.trim().to_string());
     Ok(fields)
+}
+
+/// Filesystem-backed implementation of [`ProjectRepositoryPort`] using deterministic JSON
+/// serialization and KiCad `.pos` / CSV placement parsing.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FsProjectRepository;
+
+impl ProjectRepositoryPort for FsProjectRepository {
+    type Error = StorageError;
+
+    fn save_project(&self, path: &Path, project: &Project) -> Result<(), Self::Error> {
+        save_project(path, project)
+    }
+
+    fn load_project(&self, path: &Path) -> Result<Project, Self::Error> {
+        load_project(path)
+    }
+
+    fn import_placements_text(
+        &self,
+        engine: &mut Engine,
+        content: &str,
+    ) -> Result<usize, Self::Error> {
+        import_kicad_pos(engine, content)
+    }
 }
 
 #[cfg(test)]
