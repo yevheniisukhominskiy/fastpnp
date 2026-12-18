@@ -3,8 +3,13 @@
 //! This crate has no UI and no direct hardware I/O.
 
 pub mod job;
+pub mod ports;
+pub mod use_cases;
 
 pub use job::{JobDriver, JobRunConfig, JobRunError, JobStepOutcome};
+pub use ports::{
+    ActuatorPort, CameraPort, CameraSlot, CapturedFrame, JogAxis, MotionPort, ProjectRepositoryPort,
+};
 
 use fastpnp_units::{Deg, Location, Mm, Point2D};
 use serde::{Deserialize, Serialize};
@@ -1331,40 +1336,14 @@ mod tests {
         Ok(())
     }
 
-    struct SimJobAdapter(fastpnp_hal::SimulatedController);
-
-    impl JobDriver for SimJobAdapter {
-        type Error = fastpnp_hal::HalError;
-
-        fn current_position(&self) -> Location {
-            fastpnp_hal::MotionController::position(&self.0)
-        }
-
-        fn move_to(&mut self, target: Location, speed_mm_s: f64) -> Result<(), Self::Error> {
-            fastpnp_hal::MotionController::move_to(&mut self.0, target, speed_mm_s)?;
-            // Advance simulated clock so move completes deterministically
-            let rem = self.0.remaining_duration();
-            self.0.tick(rem);
-            Ok(())
-        }
-
-        fn set_vacuum(&mut self, active: bool) -> Result<(), Self::Error> {
-            fastpnp_hal::Actuator::set_vacuum(&mut self.0, active)
-        }
-
-        fn dwell(&mut self, duration: std::time::Duration) -> Result<(), Self::Error> {
-            fastpnp_hal::Actuator::dwell(&mut self.0, duration)?;
-            self.0.tick(duration);
-            Ok(())
-        }
-    }
-
     #[test]
     fn job_state_machine_step_pause_resume_skip_disabled_and_preflight() -> Result<(), EngineError>
     {
+        use crate::ports::{ActuatorPort, InMemoryHardwarePort, MotionPort};
+
         let mut engine = Engine::new("job-fsm");
-        let mut sim = SimJobAdapter(fastpnp_hal::SimulatedController::new());
-        fastpnp_hal::MotionController::home(&mut sim.0).map_err(|_| EngineError::NothingToUndo)?;
+        let mut sim = InMemoryHardwarePort::new();
+        MotionPort::home(&mut sim).map_err(|_| EngineError::NothingToUndo)?;
 
         engine.execute(Command::AddPackage(sample_package("R0603")))?;
         engine.execute(Command::AddPart(sample_part("R_10K", "R0603")))?;
@@ -1427,7 +1406,7 @@ mod tests {
         assert_eq!(engine.project().job_state, JobState::Completed);
         assert_eq!(engine.project().current_job_index, 4);
         assert_eq!(engine.project().feeders[0].current_index, 3);
-        assert!(!fastpnp_hal::Actuator::is_vacuum_active(&sim.0));
+        assert!(!ActuatorPort::is_vacuum_active(&sim));
 
         Ok(())
     }

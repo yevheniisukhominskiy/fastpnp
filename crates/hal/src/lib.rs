@@ -6,6 +6,7 @@
 
 pub mod camera;
 pub mod gcode;
+mod port_impls;
 
 pub use camera::{clamp_brightness, Camera, CameraChannel, Frame, Light, SimulatedCamera};
 pub use gcode::{
